@@ -808,7 +808,10 @@ impl App {
         let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
         let help = HELP.replacen(
             "jless - a terminal JSON viewer",
-            &format!("jless {} - a terminal JSON viewer", env!("CARGO_PKG_VERSION")),
+            &format!(
+                "jless {} - a terminal JSON viewer",
+                env!("CARGO_PKG_VERSION")
+            ),
             1,
         );
         let child = std::process::Command::new("less")
