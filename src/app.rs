@@ -1,8 +1,10 @@
+#[cfg(feature = "clipboard")]
 use std::error::Error;
 use std::fs::File;
 use std::io;
 use std::io::Write;
 
+#[cfg(feature = "clipboard")]
 use clipboard::{ClipboardContext, ClipboardProvider};
 use rustyline::error::ReadlineError;
 use rustyline::Editor;
@@ -16,7 +18,7 @@ use crate::flatjson;
 use crate::input::TuiEvent;
 use crate::input::TuiEvent::{KeyEvent, MouseEvent, WinChEvent};
 use crate::jsonstringunescaper::{safe_unescape_json_string, UnescapeError};
-use crate::lineprinter::JS_IDENTIFIER;
+use crate::lineprinter::js_identifier;
 use crate::options::{DataFormat, Opt};
 use crate::screenwriter::{MessageSeverity, ScreenWriter};
 use crate::search::{JumpDirection, SearchDirection, SearchState};
@@ -31,6 +33,7 @@ pub struct App {
     input_filename: String,
     search_state: SearchState,
     message: Option<(String, MessageSeverity)>,
+    #[cfg(feature = "clipboard")]
     clipboard_context: Result<ClipboardContext, Box<dyn Error>>,
 }
 
@@ -126,8 +129,12 @@ impl App {
         let mut viewer = JsonViewer::new(flatjson, opt.mode);
         viewer.scrolloff_setting = opt.scrolloff;
 
-        let screen_writer =
-            ScreenWriter::init(opt, stdout, Editor::<()>::new(), TTYDimensions::default());
+        let screen_writer = ScreenWriter::init(
+            opt,
+            stdout,
+            Editor::<(), rustyline::history::DefaultHistory>::new().unwrap(),
+            TTYDimensions::default(),
+        );
 
         Ok(App {
             viewer,
@@ -137,6 +144,7 @@ impl App {
             input_filename,
             search_state: SearchState::empty(),
             message: None,
+            #[cfg(feature = "clipboard")]
             clipboard_context: ClipboardProvider::new(),
         })
     }
@@ -318,6 +326,7 @@ impl App {
                     None
                 }
                 KeyEvent(Key::Char('y')) => {
+                    #[cfg(feature = "clipboard")]
                     match &self.clipboard_context {
                         Ok(_) => {
                             self.input_state = InputState::PendingYCommand;
@@ -329,6 +338,12 @@ impl App {
                             self.set_error_message(msg);
                         }
                     }
+
+                    #[cfg(not(feature = "clipboard"))]
+                    self.set_error_message(
+                        "Clipboard support not available (built without clipboard feature)"
+                            .to_string(),
+                    );
 
                     None
                 }
@@ -853,7 +868,7 @@ impl App {
 
                 // Don't copy quotes in Data mode.
                 if self.viewer.mode == Mode::Data
-                    && JS_IDENTIFIER.is_match(&json[quoteless_range.clone()])
+                    && js_identifier().is_match(&json[quoteless_range.clone()])
                 {
                     json[quoteless_range].to_string()
                 } else {
@@ -870,14 +885,9 @@ impl App {
                     _ => unreachable!(),
                 };
 
-                match self
-                    .viewer
+                self.viewer
                     .flatjson
-                    .build_path_to_node(path_type, focused_row_index)
-                {
-                    Ok(path) => path,
-                    Err(err) => return Err(err),
-                }
+                    .build_path_to_node(path_type, focused_row_index)?
             }
         };
 
@@ -887,29 +897,40 @@ impl App {
     fn copy_content(&mut self, content_target: ContentTarget) {
         match self.get_content_target_data(content_target) {
             Ok(content) => {
-                // Checked when the user first hits 'y'.
-                let clipboard = self.clipboard_context.as_mut().unwrap();
+                #[cfg(feature = "clipboard")]
+                {
+                    // Checked when the user first hits 'y'.
+                    let clipboard = self.clipboard_context.as_mut().unwrap();
 
-                let focused_row = &self.viewer.flatjson[self.viewer.focused_row];
+                    let focused_row = &self.viewer.flatjson[self.viewer.focused_row];
 
-                let content_type = match content_target {
-                    ContentTarget::PrettyPrintedValue if focused_row.is_container() => {
-                        "pretty-printed value"
+                    let content_type = match content_target {
+                        ContentTarget::PrettyPrintedValue if focused_row.is_container() => {
+                            "pretty-printed value"
+                        }
+                        ContentTarget::PrettyPrintedValue | ContentTarget::OneLineValue => "value",
+                        ContentTarget::String => "string contents",
+                        ContentTarget::Key => "key",
+                        ContentTarget::DotPath => "path",
+                        ContentTarget::BracketPath => "bracketed path",
+                        ContentTarget::QueryPath => "query path",
+                    };
+
+                    if let Err(err) = clipboard.set_contents(content) {
+                        self.set_error_message(format!(
+                            "Unable to copy {content_type} to clipboard: {err}"
+                        ));
+                    } else {
+                        self.set_info_message(format!("Copied {content_type} to clipboard"));
                     }
-                    ContentTarget::PrettyPrintedValue | ContentTarget::OneLineValue => "value",
-                    ContentTarget::String => "string contents",
-                    ContentTarget::Key => "key",
-                    ContentTarget::DotPath => "path",
-                    ContentTarget::BracketPath => "bracketed path",
-                    ContentTarget::QueryPath => "query path",
-                };
-
-                if let Err(err) = clipboard.set_contents(content) {
-                    self.set_error_message(format!(
-                        "Unable to copy {content_type} to clipboard: {err}"
-                    ));
-                } else {
-                    self.set_info_message(format!("Copied {content_type} to clipboard"));
+                }
+                #[cfg(not(feature = "clipboard"))]
+                {
+                    let _ = content;
+                    self.set_error_message(
+                        "Clipboard support not available (built without clipboard feature)"
+                            .to_string(),
+                    );
                 }
             }
             Err(err) => self.set_warning_message(err),
