@@ -30,11 +30,9 @@ pub enum JsonToken {
     String,
 
     // Whitespace; need separate newline token to handle newline-delimited JSON.
+    #[regex(r"//[^\n]*", logos::skip)]
     #[token("\n")]
     Newline,
     #[regex("[ \t\r]+", logos::skip)]
     Whitespace,
-
-    #[error]
-    Error,
 }

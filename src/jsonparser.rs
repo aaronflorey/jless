@@ -33,7 +33,10 @@ impl<'a> JsonParser<'a> {
         if self.peeked_token.is_some() {
             self.peeked_token.take().unwrap()
         } else {
-            self.tokenizer.next()
+            match self.tokenizer.next() {
+                Some(Ok(token)) => Some(token),
+                _ => None,
+            }
         }
     }
 
@@ -48,7 +51,10 @@ impl<'a> JsonParser<'a> {
 
     fn peek_token_or_eof(&mut self) -> Option<JsonToken> {
         if self.peeked_token.is_none() {
-            self.peeked_token = Some(self.tokenizer.next());
+            self.peeked_token = Some(match self.tokenizer.next() {
+                Some(Ok(token)) => Some(token),
+                _ => None,
+            });
         }
 
         self.peeked_token.unwrap()
@@ -100,44 +106,23 @@ impl<'a> JsonParser<'a> {
 
         self.max_depth = self.max_depth.max(self.parents.len());
 
-        loop {
-            match self.peek_token()? {
-                JsonToken::OpenCurly => {
-                    return self.parse_object();
-                }
-                JsonToken::OpenSquare => {
-                    return self.parse_array();
-                }
-                JsonToken::Null => {
-                    return self.parse_null();
-                }
-                JsonToken::True => {
-                    return self.parse_bool(true);
-                }
-                JsonToken::False => {
-                    return self.parse_bool(false);
-                }
-                JsonToken::Number => {
-                    return self.parse_number();
-                }
-                JsonToken::String => {
-                    return self.parse_string();
-                }
+        match self.peek_token()? {
+            JsonToken::OpenCurly => self.parse_object(),
+            JsonToken::OpenSquare => self.parse_array(),
+            JsonToken::Null => self.parse_null(),
+            JsonToken::True => self.parse_bool(true),
+            JsonToken::False => self.parse_bool(false),
+            JsonToken::Number => self.parse_number(),
+            JsonToken::String => self.parse_string(),
 
-                JsonToken::Whitespace | JsonToken::Newline => {
-                    panic!("Should have just consumed whitespace");
-                }
-
-                JsonToken::Error => {
-                    return Err("Parse error".to_string());
-                }
-                JsonToken::CloseCurly
-                | JsonToken::CloseSquare
-                | JsonToken::Colon
-                | JsonToken::Comma => {
-                    return Err(format!("Unexpected character: {:?}", self.tokenizer.span()));
-                }
+            JsonToken::Whitespace | JsonToken::Newline => {
+                panic!("Should have just consumed whitespace");
             }
+
+            JsonToken::CloseCurly
+            | JsonToken::CloseSquare
+            | JsonToken::Colon
+            | JsonToken::Comma => Err(format!("Unexpected character: {:?}", self.tokenizer.span())),
         }
     }
 
@@ -495,5 +480,24 @@ mod tests {
         assert_eq!(rows[6].range, 40..44); // true
         assert_eq!(rows[7].range, 46..51); // false
         assert_eq!(rows[8].range, 51..52); // ]
+    }
+
+    #[test]
+    fn test_single_line_comments_are_ignored() {
+        let json = indoc::indoc! {r#"
+            {
+              // object comment
+              "a": 1,
+              "b": [
+                true // array comment
+              ]
+            }
+        "#}
+        .to_owned();
+
+        let (_, pretty_printed, max_depth) = parse(json).unwrap();
+
+        assert_eq!(pretty_printed, r#"{ "a": 1, "b": [true] }"#);
+        assert_eq!(max_depth, 2);
     }
 }
