@@ -806,6 +806,11 @@ impl App {
 
     fn show_help(&mut self) {
         let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
+        let help = HELP.replacen(
+            "jless - a terminal JSON viewer",
+            &format!("jless {} - a terminal JSON viewer", env!("CARGO_PKG_VERSION")),
+            1,
+        );
         let child = std::process::Command::new("less")
             .arg("-r")
             .stdin(std::process::Stdio::piped())
@@ -815,7 +820,7 @@ impl App {
         match child {
             Ok(mut child) => {
                 if let Some(ref mut stdin) = child.stdin {
-                    let _ = stdin.write(HELP.as_bytes());
+                    let _ = stdin.write(help.as_bytes());
                     let _ = stdin.flush();
                 }
                 let _ = child.wait();
