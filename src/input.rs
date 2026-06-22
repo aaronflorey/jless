@@ -25,10 +25,13 @@ pub fn remap_dev_tty_to_stdin() {
     //
     // https://github.com/kkawakam/rustyline/issues/599
     unsafe {
+        extern "C" {
+            static stdin: *mut libc::FILE;
+        }
         // freopen(3) docs: https://linux.die.net/man/3/freopen
         let filename = std::ffi::CString::new("/dev/tty").unwrap();
         let path = std::ffi::CString::new("r").unwrap();
-        let _ = libc::freopen(filename.as_ptr(), path.as_ptr(), libc_stdhandle::stdin());
+        let _ = libc::freopen(filename.as_ptr(), path.as_ptr(), stdin);
     }
 }
 

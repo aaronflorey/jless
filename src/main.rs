@@ -4,13 +4,10 @@
 // Sometimes "x >= y + 1" is semantically clearer than "x > y"
 #![allow(clippy::int_plus_one)]
 
-extern crate lazy_static;
-extern crate libc_stdhandle;
-
 use std::fs::File;
 use std::io;
+use std::io::IsTerminal;
 use std::io::Read;
-use std::path::PathBuf;
 
 use clap::Parser;
 use termion::cursor::HideCursor;
@@ -51,7 +48,7 @@ fn main() {
 
     let data_format = determine_data_format(opt.data_format(), &input_filename);
 
-    if !isatty::stdout_isatty() {
+    if !std::io::stdout().is_terminal() {
         print_pretty_printed_input(input_string, data_format);
         std::process::exit(0);
     }
@@ -102,7 +99,7 @@ fn get_input_and_filename(opt: &Opt) -> io::Result<(String, String)> {
 
     match &opt.input {
         None => {
-            if isatty::stdin_isatty() {
+            if std::io::stdin().is_terminal() {
                 println!("Missing filename (\"jless --help\" for help)");
                 std::process::exit(1);
             }
@@ -110,7 +107,7 @@ fn get_input_and_filename(opt: &Opt) -> io::Result<(String, String)> {
             io::stdin().read_to_string(&mut input_string)?;
         }
         Some(path) => {
-            if *path == PathBuf::from("-") {
+            if path.as_os_str() == "-" {
                 filename = "STDIN".to_string();
                 io::stdin().read_to_string(&mut input_string)?;
             } else {

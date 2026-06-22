@@ -8,7 +8,6 @@ use unicode_width::UnicodeWidthStr;
 /// This module provides functionality for truncating strings,
 /// displaying them, and manipulating which portion of the string
 /// is visible.
-
 /// A TruncatedStrView represents an attempt to fit a string within
 /// a given amount of available space. When `range` is None, it
 /// signifies that the string cannot be represented at all in the
@@ -191,13 +190,13 @@ impl TruncatedStrView {
     /// Check whether this is a view of a string that is totally elided,
     /// that is, it is represented by a single ellipsis.
     pub fn is_completely_elided(&self) -> bool {
-        self.range.map_or(false, |r| r.is_completely_elided())
+        self.range.is_some_and(|r| r.is_completely_elided())
     }
 
     /// Check whether this is a view of a string that fits in the available
     /// space and shows at least one character (i.e., isn't totally elided).
     pub fn any_contents_visible(&self) -> bool {
-        self.range.map_or(false, |r| !r.is_completely_elided())
+        self.range.is_some_and(|r| !r.is_completely_elided())
     }
 
     // Creates a RangeAdjuster that represents the current state of

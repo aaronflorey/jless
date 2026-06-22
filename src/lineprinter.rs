@@ -3,6 +3,7 @@ use std::fmt;
 use std::fmt::Write;
 use std::iter::Peekable;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use regex::Regex;
 
@@ -87,8 +88,9 @@ const EXPANDED_CONTAINER: &str = "▽ ";
 const INDICATOR_WIDTH: isize = 2;
 const NO_FOCUSED_MATCH: Range<usize> = 0..0;
 
-lazy_static::lazy_static! {
-    pub static ref JS_IDENTIFIER: Regex = Regex::new("^[_$a-zA-Z][_$a-zA-Z0-9]*$").unwrap();
+pub fn js_identifier() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new("^[_$a-zA-Z][_$a-zA-Z0-9]*$").unwrap())
 }
 
 enum LabelType {
@@ -453,7 +455,7 @@ impl<'a, 'b> LinePrinter<'a, 'b> {
 
             if key_open_delimiter == "[" {
                 delimiter = DelimiterPair::Square;
-            } else if self.mode == Mode::Line || !JS_IDENTIFIER.is_match(key_without_delimiter) {
+            } else if self.mode == Mode::Line || !js_identifier().is_match(key_without_delimiter) {
                 delimiter = DelimiterPair::Quote;
             }
 
@@ -965,7 +967,7 @@ impl<'a, 'b> LinePrinter<'a, 'b> {
 
             if key_open_delimiter == "[" {
                 delimiter = DelimiterPair::Square;
-            } else if always_quote_string_object_keys || !JS_IDENTIFIER.is_match(key_ref) {
+            } else if always_quote_string_object_keys || !js_identifier().is_match(key_ref) {
                 delimiter = DelimiterPair::Quote;
             }
 

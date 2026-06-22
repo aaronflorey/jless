@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use regex::{Captures, Regex, RegexBuilder};
 
@@ -50,12 +51,14 @@ pub enum ImmediateSearchState {
 pub type MatchRangeIter<'a> = std::slice::Iter<'a, Range<usize>>;
 const STATIC_EMPTY_SLICE: &[Range<usize>] = &[];
 
-lazy_static::lazy_static! {
-    static ref SQUARE_AND_CURLY_BRACKETS: Regex = Regex::new(r"(\\\[|\[|\\\]|\]|\\\{|\{|\\\}|\})").unwrap();
+fn square_and_curly_brackets() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\\\[|\[|\\\]|\]|\\\{|\{|\\\}|\})").unwrap())
 }
 
-lazy_static::lazy_static! {
-    static ref UPPER_CASE: Regex = Regex::new("[[:upper:]]").unwrap();
+fn upper_case() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new("[[:upper:]]").unwrap())
 }
 
 impl SearchState {
@@ -85,14 +88,14 @@ impl SearchState {
         let case_sensitive = if case_sensitive_specified {
             true
         } else {
-            UPPER_CASE.is_match(regex_input)
+            upper_case().is_match(regex_input)
         };
 
         (regex_input, case_sensitive)
     }
 
-    fn invert_square_and_curly_bracket_escaping(regex: &str) -> Cow<str> {
-        SQUARE_AND_CURLY_BRACKETS.replace_all(regex, |caps: &Captures| match &caps[0] {
+    fn invert_square_and_curly_bracket_escaping(regex: &str) -> Cow<'_, str> {
+        square_and_curly_brackets().replace_all(regex, |caps: &Captures| match &caps[0] {
             "\\[" => "[".to_owned(),
             "[" => "\\[".to_owned(),
             "\\]" => "]".to_owned(),
@@ -233,7 +236,7 @@ impl SearchState {
     /// Return an iterator over all the stored matches. We pass in a
     /// start index that will be used to efficiently skip any matches
     /// before that index.
-    pub fn matches_iter(&self, range_start: usize) -> MatchRangeIter {
+    pub fn matches_iter(&self, range_start: usize) -> MatchRangeIter<'_> {
         match self.immediate_state {
             ImmediateSearchState::NotSearching => STATIC_EMPTY_SLICE.iter(),
             ImmediateSearchState::MatchesVisible

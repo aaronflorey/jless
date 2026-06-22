@@ -229,7 +229,7 @@ impl FlatJson {
 
                 write!(buf, "[{key}]")
             } else {
-                if path_type != PathType::Bracket && lineprinter::JS_IDENTIFIER.is_match(key) {
+                if path_type != PathType::Bracket && lineprinter::js_identifier().is_match(key) {
                     write!(buf, ".{key}")
                 } else {
                     if path_type == PathType::Query && row.depth == 1 {
