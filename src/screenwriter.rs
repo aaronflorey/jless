@@ -571,3 +571,35 @@ impl ScreenWriter {
         }
     }
 }
+
+pub(crate) fn toggle_line_number_mode(
+    show_absolute_line_numbers: &mut bool,
+    show_relative_line_numbers: &mut bool,
+) {
+    if *show_absolute_line_numbers == *show_relative_line_numbers {
+        *show_absolute_line_numbers = true;
+        *show_relative_line_numbers = false;
+    } else {
+        *show_absolute_line_numbers = !*show_absolute_line_numbers;
+        *show_relative_line_numbers = !*show_relative_line_numbers;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toggle_line_number_mode;
+
+    #[test]
+    fn toggle_line_number_mode_cases() {
+        for (start_absolute, start_relative, expected_absolute, expected_relative) in [
+            (true, false, false, true),
+            (false, true, true, false),
+            (true, true, true, false),
+            (false, false, true, false),
+        ] {
+            let (mut absolute, mut relative) = (start_absolute, start_relative);
+            toggle_line_number_mode(&mut absolute, &mut relative);
+            assert_eq!((absolute, relative), (expected_absolute, expected_relative));
+        }
+    }
+}
