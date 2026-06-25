@@ -6,7 +6,9 @@ use std::io::Write;
 
 #[cfg(feature = "clipboard")]
 use clipboard::{ClipboardContext, ClipboardProvider};
+use rustyline::config::{Behavior, Config};
 use rustyline::error::ReadlineError;
+use rustyline::history::DefaultHistory;
 use rustyline::Editor;
 use termion::event::Key;
 use termion::event::MouseButton::{Left, WheelDown, WheelUp};
@@ -129,10 +131,11 @@ impl App {
         let mut viewer = JsonViewer::new(flatjson, opt.mode);
         viewer.scrolloff_setting = opt.scrolloff;
 
+        let rl_config = Config::builder().behavior(Behavior::PreferTerm).build();
         let screen_writer = ScreenWriter::init(
             opt,
             stdout,
-            Editor::<(), rustyline::history::DefaultHistory>::new().unwrap(),
+            Editor::<(), DefaultHistory>::with_config(rl_config).unwrap(),
             TTYDimensions::default(),
         );
 

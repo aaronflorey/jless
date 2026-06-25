@@ -86,17 +86,12 @@ impl ScreenWriter {
     }
 
     pub fn print_viewer(&mut self, viewer: &JsonViewer, search_state: &SearchState) {
-        match self.print_screen_impl(viewer, search_state) {
-            Ok(_) => match self.terminal.flush_contents(&mut self.stdout) {
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Error while printing viewer: {e}");
-                }
-            },
-            Err(e) => {
-                eprintln!("Error while printing viewer: {e}");
-            }
+        if let Err(e) = self.print_screen_impl(viewer, search_state) {
+            eprintln!("Error while printing viewer: {e}");
+            return;
         }
+
+        self.flush_terminal("viewer");
     }
 
     pub fn print_status_bar(
@@ -107,22 +102,19 @@ impl ScreenWriter {
         search_state: &SearchState,
         message: &Option<(String, MessageSeverity)>,
     ) {
-        match self.print_status_bar_impl(
-            viewer,
-            input_buffer,
-            input_filename,
-            search_state,
-            message,
-        ) {
-            Ok(_) => match self.terminal.flush_contents(&mut self.stdout) {
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Error while printing status bar: {e}");
-                }
-            },
-            Err(e) => {
-                eprintln!("Error while printing status bar: {e}");
-            }
+        if let Err(e) =
+            self.print_status_bar_impl(viewer, input_buffer, input_filename, search_state, message)
+        {
+            eprintln!("Error while printing status bar: {e}");
+            return;
+        }
+
+        self.flush_terminal("status bar");
+    }
+
+    fn flush_terminal(&mut self, context: &str) {
+        if let Err(e) = self.terminal.flush_contents(&mut self.stdout) {
+            eprintln!("Error while printing {context}: {e}");
         }
     }
 

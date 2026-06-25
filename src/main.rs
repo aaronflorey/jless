@@ -95,27 +95,26 @@ fn print_pretty_printed_input(input: String, data_format: DataFormat) {
 
 fn get_input_and_filename(opt: &Opt) -> io::Result<(String, String)> {
     let mut input_string = String::new();
-    let filename;
 
-    match &opt.input {
+    let filename = match &opt.input {
         None => {
             if std::io::stdin().is_terminal() {
                 println!("Missing filename (\"jless --help\" for help)");
                 std::process::exit(1);
             }
-            filename = "STDIN".to_string();
             io::stdin().read_to_string(&mut input_string)?;
+            "STDIN".to_string()
         }
         Some(path) => {
             if path.as_os_str() == "-" {
-                filename = "STDIN".to_string();
                 io::stdin().read_to_string(&mut input_string)?;
+                "STDIN".to_string()
             } else {
                 File::open(path)?.read_to_string(&mut input_string)?;
-                filename = String::from(path.file_name().unwrap().to_string_lossy());
+                path.file_name().unwrap().to_string_lossy().into_owned()
             }
         }
-    }
+    };
 
     Ok((input_string, filename))
 }
