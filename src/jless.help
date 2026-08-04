@@ -256,6 +256,14 @@
   :set norelativenumber   Don't show relative line numbers.
   :set relativenumber!    Toggle whether showing relative line numbers.
 
+      Mouse capture controls whether jless receives mouse clicks and scroll
+      events. Disable it to highlight and copy visible text using your
+      terminal's normal selection and copy controls.
+
+  :set mouse              Enable mouse capture.
+  :set nomouse            Disable mouse capture for terminal text selection.
+  :set mouse!             Toggle mouse capture.
+
       When just using relative line numbers, "0" will be displayed next to the
       currently focused line. When both flags are set, the absolute line
       number will be displayed next to the focused lines, and all other line

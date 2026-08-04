@@ -35,6 +35,7 @@ pub struct App {
     input_filename: String,
     search_state: SearchState,
     message: Option<(String, MessageSeverity)>,
+    mouse_capture_enabled: bool,
     #[cfg(feature = "clipboard")]
     clipboard_context: Result<ClipboardContext, Box<dyn Error>>,
 }
@@ -81,6 +82,7 @@ enum Command {
     Help,
     SetShowLineNumber(Option<bool>),
     SetShowRelativeLineNumber(Option<bool>),
+    SetMouseCapture(Option<bool>),
     WriteFile {
         filename: String,
         overwrite_existing: bool,
@@ -147,6 +149,7 @@ impl App {
             input_filename,
             search_state: SearchState::empty(),
             message: None,
+            mouse_capture_enabled: true,
             #[cfg(feature = "clipboard")]
             clipboard_context: ClipboardProvider::new(),
         })
@@ -181,7 +184,7 @@ impl App {
             if self.input_state == InputState::WaitingForAnyKeyPress {
                 if matches!(event, KeyEvent(_)) {
                     let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-                    let _ = write!(self.screen_writer.stdout, "{ENABLE_MOUSE_BUTTON_TRACKING}");
+                    self.apply_mouse_capture_setting();
                     self.input_state = InputState::Default;
                     self.draw_screen();
                     self.message = None;
@@ -204,7 +207,7 @@ impl App {
                 // Re-enable all the terminal settings.
                 let _ = write!(self.screen_writer.stdout, "{}", termion::cursor::Hide);
                 let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-                let _ = write!(self.screen_writer.stdout, "{ENABLE_MOUSE_BUTTON_TRACKING}");
+                self.apply_mouse_capture_setting();
                 let _ = self.screen_writer.stdout.activate_raw_mode();
                 // I'm not exactly sure why we have to do this.
                 self.draw_screen();
@@ -521,6 +524,10 @@ impl App {
                                         self.screen_writer.show_relative_line_numbers =
                                             !self.screen_writer.show_relative_line_numbers
                                     }
+                                    Command::SetMouseCapture(new_value) => {
+                                        let enabled = new_value.unwrap_or(!self.mouse_capture_enabled);
+                                        self.set_mouse_capture(enabled);
+                                    }
                                     Command::WriteFile {
                                         filename,
                                         overwrite_existing,
@@ -625,6 +632,27 @@ impl App {
             &self.search_state,
             &self.message,
         );
+    }
+
+    fn set_mouse_capture(&mut self, enabled: bool) {
+        self.mouse_capture_enabled = enabled;
+        self.apply_mouse_capture_setting();
+
+        let message = if enabled {
+            "Mouse capture enabled"
+        } else {
+            "Mouse capture disabled; use terminal selection to copy text"
+        };
+        self.set_info_message(message.to_string());
+    }
+
+    fn apply_mouse_capture_setting(&mut self) {
+        let mouse_tracking = if self.mouse_capture_enabled {
+            ENABLE_MOUSE_BUTTON_TRACKING
+        } else {
+            DISABLE_MOUSE_BUTTON_TRACKING
+        };
+        let _ = write!(self.screen_writer.stdout, "{mouse_tracking}");
     }
 
     fn set_info_message(&mut self, s: String) {
@@ -786,6 +814,9 @@ impl App {
                 "relativenumber" => Command::SetShowRelativeLineNumber(Some(true)),
                 "relativenumber!" => Command::SetShowRelativeLineNumber(None),
                 "norelativenumber" => Command::SetShowRelativeLineNumber(Some(false)),
+                "mouse" => Command::SetMouseCapture(Some(true)),
+                "mouse!" => Command::SetMouseCapture(None),
+                "nomouse" => Command::SetMouseCapture(Some(false)),
                 _ => Command::Unknown,
             },
             ["w" | "write", filename] => Command::WriteFile {
@@ -816,6 +847,7 @@ impl App {
 
     fn show_help(&mut self) {
         let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
+        let _ = write!(self.screen_writer.stdout, "{DISABLE_MOUSE_BUTTON_TRACKING}");
         let help = HELP.replacen(
             "jless - a terminal JSON viewer",
             &format!(
@@ -844,6 +876,7 @@ impl App {
         }
 
         let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
+        self.apply_mouse_capture_setting();
     }
 
     fn get_content_target_data(&self, content_target: ContentTarget) -> Result<String, String> {
@@ -1020,5 +1053,30 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, Command};
+
+    #[test]
+    fn parse_mouse_capture_commands() {
+        assert!(matches!(
+            App::parse_command("set mouse"),
+            Command::SetMouseCapture(Some(true))
+        ));
+        assert!(matches!(
+            App::parse_command("set nomouse"),
+            Command::SetMouseCapture(Some(false))
+        ));
+        assert!(matches!(
+            App::parse_command("set mouse!"),
+            Command::SetMouseCapture(None)
+        ));
+        assert!(matches!(
+            App::parse_command("set nomouse!"),
+            Command::Unknown
+        ));
     }
 }
