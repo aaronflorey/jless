@@ -2,21 +2,27 @@
 use std::error::Error;
 use std::fs::File;
 use std::io;
+use std::io::Stdout;
 use std::io::Write;
 
 #[cfg(feature = "clipboard")]
 use clipboard::{ClipboardContext, ClipboardProvider};
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
+use crossterm::terminal::{
+    self, disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen,
+};
 use rustyline::config::{Behavior, Config};
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
-use termion::event::Key;
-use termion::event::MouseButton::{Left, WheelDown, WheelUp};
-use termion::event::MouseEvent::Press;
-use termion::raw::RawTerminal;
-use termion::screen::{ToAlternateScreen, ToMainScreen};
 
 use crate::flatjson;
+use crate::input::Key;
+use crate::input::MouseButton::{Left, WheelDown, WheelUp};
+use crate::input::MouseEvent::Press;
 use crate::input::TuiEvent;
 use crate::input::TuiEvent::{KeyEvent, MouseEvent, WinChEvent};
 use crate::jsonstringunescaper::{safe_unescape_json_string, UnescapeError};
@@ -55,6 +61,7 @@ enum InputState {
     PendingPCommand,
     PendingYCommand,
     PendingZCommand,
+    ShowingKeybindingHelp,
     WaitingForAnyKeyPress,
 }
 
@@ -97,33 +104,13 @@ const HELP: &str = std::include_str!("./jless.help");
 pub const MAX_BUFFER_SIZE: usize = 9;
 const BELL: &str = "\x07";
 
-// https://docs.rs/termion/2.0.1/src/termion/input.rs.html#176-180
-//
-// The termion MouseTerminal sends the following escape codes:
-//
-// ESC [ ? 1000 h
-// ESC [ ? 1002 h
-// ESC [ ? 1015 h
-// ESC [ ? 1006 h
-//
-// https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
-//
-// 1000 enables better mouse support; 1002 enables button-event tracking,
-// then 1015 and 1006 change the format that mouse events are sent in.
-// (It seems like 1006 overrides 1015, but probably some legacy issue somewhere.)
-//
-// When we print stuff to the screen with 'p', we want to allow the user to
-// highlight it with their mouse, so we disable the regular mouse button tracking.
-const DISABLE_MOUSE_BUTTON_TRACKING: &str = "\x1b[?1002l";
-const ENABLE_MOUSE_BUTTON_TRACKING: &str = "\x1b[?1002h";
-
 impl App {
     pub fn new(
         opt: &Opt,
         data: String,
         data_format: DataFormat,
         input_filename: String,
-        stdout: RawTerminal<Box<dyn Write>>,
+        stdout: Stdout,
     ) -> Result<App, String> {
         let flatjson = match Self::parse_input(data, data_format) {
             Ok(flatjson) => flatjson,
@@ -163,17 +150,30 @@ impl App {
     }
 
     pub fn run(&mut self, input: Box<dyn Iterator<Item = io::Result<TuiEvent>>>) {
-        let dimensions = TTYDimensions::from_size(termion::terminal_size().unwrap());
+        let dimensions = TTYDimensions::from_size(terminal::size().unwrap());
         self.viewer.dimensions = dimensions.without_status_bar();
         self.screen_writer.dimensions = dimensions;
         self.draw_screen();
 
+        let mut consecutive_errors = 0u32;
         for event in input {
             let event = match event {
-                Ok(event) => event,
+                Ok(event) => {
+                    consecutive_errors = 0;
+                    event
+                }
                 Err(io_error) => {
+                    consecutive_errors += 1;
                     self.set_error_message(format!("Error: {io_error}"));
                     self.draw_status_bar();
+                    // Yield so we don't spin at 100% CPU and so the terminal
+                    // has time to draw the error message instead of
+                    // flickering. After a small burst of errors, give up
+                    // and exit so the user is not trapped in a frozen UI.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if consecutive_errors > 20 {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -183,8 +183,23 @@ impl App {
             // state. (We ignore the actual value of the key they press.)
             if self.input_state == InputState::WaitingForAnyKeyPress {
                 if matches!(event, KeyEvent(_)) {
-                    let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-                    self.apply_mouse_capture_setting();
+                    self.restore_tui();
+                    self.input_state = InputState::Default;
+                    self.draw_screen();
+                    self.message = None;
+                }
+                continue;
+            }
+
+            if self.input_state == InputState::ShowingKeybindingHelp {
+                if matches!(event, WinChEvent) {
+                    let dimensions = TTYDimensions::from_size(terminal::size().unwrap());
+                    self.screen_writer.dimensions = dimensions;
+                    self.viewer.perform_action(Action::ResizeViewerDimensions(
+                        dimensions.without_status_bar(),
+                    ));
+                    self.draw_screen();
+                } else {
                     self.input_state = InputState::Default;
                     self.draw_screen();
                     self.message = None;
@@ -196,20 +211,19 @@ impl App {
             // ourself, then loop around and process the next input.
             if matches!(event, KeyEvent(Key::Ctrl('z'))) {
                 // Restore terminal prior to suspending.
-                let _ = self.screen_writer.stdout.suspend_raw_mode();
-                let _ = write!(self.screen_writer.stdout, "{DISABLE_MOUSE_BUTTON_TRACKING}");
-                let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
-                let _ = write!(self.screen_writer.stdout, "{}", termion::cursor::Show);
-                let _ = self.screen_writer.stdout.flush();
+                let _ = disable_raw_mode();
+                let _ = execute!(
+                    self.screen_writer.stdout,
+                    DisableMouseCapture,
+                    LeaveAlternateScreen,
+                    Show
+                );
                 unsafe {
                     libc::kill(0, libc::SIGSTOP);
                 }
                 // Re-enable all the terminal settings.
-                let _ = write!(self.screen_writer.stdout, "{}", termion::cursor::Hide);
-                let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-                self.apply_mouse_capture_setting();
-                let _ = self.screen_writer.stdout.activate_raw_mode();
-                // I'm not exactly sure why we have to do this.
+                let _ = enable_raw_mode();
+                self.restore_tui();
                 self.draw_screen();
                 continue;
             }
@@ -235,7 +249,7 @@ impl App {
                 // Put this first so the current input state doesn't get reset
                 // when resizing the window.
                 WinChEvent => {
-                    let dimensions = TTYDimensions::from_size(termion::terminal_size().unwrap());
+                    let dimensions = TTYDimensions::from_size(terminal::size().unwrap());
                     self.screen_writer.dimensions = dimensions;
                     Some(Action::ResizeViewerDimensions(
                         dimensions.without_status_bar(),
@@ -308,7 +322,7 @@ impl App {
                 KeyEvent(Key::Ctrl('c') | Key::Char('q')) => break,
                 // Show the help page
                 KeyEvent(Key::F(1)) => {
-                    self.show_help();
+                    self.input_state = InputState::ShowingKeybindingHelp;
                     None
                 }
                 KeyEvent(Key::Esc) => {
@@ -525,7 +539,8 @@ impl App {
                                             !self.screen_writer.show_relative_line_numbers
                                     }
                                     Command::SetMouseCapture(new_value) => {
-                                        let enabled = new_value.unwrap_or(!self.mouse_capture_enabled);
+                                        let enabled =
+                                            new_value.unwrap_or(!self.mouse_capture_enabled);
                                         self.set_mouse_capture(enabled);
                                     }
                                     Command::WriteFile {
@@ -573,14 +588,10 @@ impl App {
                         }
                         Press(WheelUp, _, _) => Some(Action::ScrollUp(3)),
                         Press(WheelDown, _, _) => Some(Action::ScrollDown(3)),
-                        // Ignore all other mouse events and don't redraw the screen.
-                        _ => {
-                            continue;
-                        }
                     }
                 }
-                TuiEvent::Unknown(bytes) => {
-                    self.set_error_message(format!("Unknown byte sequence: {bytes:?}"));
+                TuiEvent::Unknown(event) => {
+                    self.set_error_message(format!("Unknown terminal event: {event}"));
                     None
                 }
             };
@@ -614,24 +625,19 @@ impl App {
         }
     }
 
-    fn draw_screen(&mut self) {
-        self.screen_writer.print(
-            &self.viewer,
-            &self.input_buffer,
-            &self.input_filename,
-            &self.search_state,
-            &self.message,
+    pub fn restore_terminal(&mut self) {
+        let _ = execute!(
+            self.screen_writer.stdout,
+            Show,
+            DisableMouseCapture,
+            LeaveAlternateScreen
         );
+        let _ = disable_raw_mode();
     }
 
-    fn draw_status_bar(&mut self) {
-        self.screen_writer.print_status_bar(
-            &self.viewer,
-            &self.input_buffer,
-            &self.input_filename,
-            &self.search_state,
-            &self.message,
-        );
+    fn restore_tui(&mut self) {
+        let _ = execute!(self.screen_writer.stdout, Hide, EnterAlternateScreen);
+        self.apply_mouse_capture_setting();
     }
 
     fn set_mouse_capture(&mut self, enabled: bool) {
@@ -647,12 +653,32 @@ impl App {
     }
 
     fn apply_mouse_capture_setting(&mut self) {
-        let mouse_tracking = if self.mouse_capture_enabled {
-            ENABLE_MOUSE_BUTTON_TRACKING
+        if self.mouse_capture_enabled {
+            let _ = execute!(self.screen_writer.stdout, EnableMouseCapture);
         } else {
-            DISABLE_MOUSE_BUTTON_TRACKING
-        };
-        let _ = write!(self.screen_writer.stdout, "{mouse_tracking}");
+            let _ = execute!(self.screen_writer.stdout, DisableMouseCapture);
+        }
+    }
+
+    fn draw_screen(&mut self) {
+        self.screen_writer.print(
+            &self.viewer,
+            &self.input_buffer,
+            &self.input_filename,
+            &self.search_state,
+            &self.message,
+            self.input_state == InputState::ShowingKeybindingHelp,
+        );
+    }
+
+    fn draw_status_bar(&mut self) {
+        self.screen_writer.print_status_bar(
+            &self.viewer,
+            &self.input_buffer,
+            &self.input_filename,
+            &self.search_state,
+            &self.message,
+        );
     }
 
     fn set_info_message(&mut self, s: String) {
@@ -671,7 +697,14 @@ impl App {
     // the user deliberately cancels the prompt via Ctrl-C or Ctrl-D, or
     // if an actual error occurs, in which case an error message is set.
     fn readline(&mut self, prompt: &str, purpose: &str) -> Option<String> {
-        match self.screen_writer.get_command(prompt) {
+        // Rustyline reads terminal input directly while raw mode is disabled.
+        // Disable mouse capture as well so mouse motion sequences are not
+        // interpreted as characters in the prompt.
+        let _ = execute!(self.screen_writer.stdout, DisableMouseCapture);
+        let result = self.screen_writer.get_command(prompt);
+        self.apply_mouse_capture_setting();
+
+        match result {
             Ok(s) => Some(s),
             // User hit Ctrl-C or Ctrl-D to cancel prompt
             Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => None,
@@ -846,8 +879,13 @@ impl App {
     }
 
     fn show_help(&mut self) {
-        let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
-        let _ = write!(self.screen_writer.stdout, "{DISABLE_MOUSE_BUTTON_TRACKING}");
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            self.screen_writer.stdout,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            Show
+        );
         let help = HELP.replacen(
             "jless - a terminal JSON viewer",
             &format!(
@@ -875,8 +913,8 @@ impl App {
             }
         }
 
-        let _ = write!(self.screen_writer.stdout, "{ToAlternateScreen}");
-        self.apply_mouse_capture_setting();
+        let _ = enable_raw_mode();
+        self.restore_tui();
     }
 
     fn get_content_target_data(&self, content_target: ContentTarget) -> Result<String, String> {
@@ -992,22 +1030,23 @@ impl App {
         match self.get_content_target_data(content_target) {
             Ok(content) => {
                 // Exit raw mode so that the terminal interprets newlines as usual.
-                let _ = self.screen_writer.stdout.suspend_raw_mode();
+                let _ = disable_raw_mode();
                 // Go to the main screen so that the text will persist after exiting.
-                let _ = write!(self.screen_writer.stdout, "{ToMainScreen}");
-                // Disable mouse button tracking so that the user can use their mouse
-                // to highlight the text.
-                let _ = write!(self.screen_writer.stdout, "{DISABLE_MOUSE_BUTTON_TRACKING}");
+                let _ = execute!(
+                    self.screen_writer.stdout,
+                    LeaveAlternateScreen,
+                    DisableMouseCapture,
+                    Show,
+                    Clear(ClearType::All),
+                    MoveTo(0, 0)
+                );
                 let _ = write!(
                     self.screen_writer.stdout,
-                    "{}{}{}\n\nPress any key to continue.",
-                    termion::clear::All,
-                    termion::cursor::Goto(1, 1),
-                    content
+                    "{content}\n\nPress any key to continue."
                 );
                 let _ = self.screen_writer.stdout.flush();
                 // Go back to raw mode so we can immediately get key presses.
-                let _ = self.screen_writer.stdout.activate_raw_mode();
+                let _ = enable_raw_mode();
                 true
             }
             Err(err) => {

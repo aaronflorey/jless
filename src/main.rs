@@ -10,10 +10,12 @@ use std::io::IsTerminal;
 use std::io::Read;
 
 use clap::Parser;
-use termion::cursor::HideCursor;
-use termion::input::MouseTerminal;
-use termion::raw::IntoRawMode;
-use termion::screen::AlternateScreen;
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 
 mod app;
 mod flatjson;
@@ -48,31 +50,34 @@ fn main() {
 
     let data_format = determine_data_format(opt.data_format(), &input_filename);
 
-    if !std::io::stdout().is_terminal() {
+    // The TUI on macOS depends on fd 0 remaining the inherited tty so
+    // that mio/kqueue can register it. A fresh `/dev/tty` open strips the
+    // `O_EVTONLY` flag the kernel attaches to inherited stdio fds, which
+    // makes `kevent` reject the fd with EINVAL and freezes the UI. If
+    // stdin is not a terminal, we therefore fall back to non-interactive
+    // pretty-print rather than entering a TUI we cannot drive.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         print_pretty_printed_input(input_string, data_format);
         std::process::exit(0);
     }
 
-    // We use freopen to remap /dev/tty to STDIN so that rustyline works when
-    // JSON input is provided via STDIN. rustyline gets initialized when we
-    // create the App, so by putting this before creating the app, we make
-    // sure rustyline gets the /dev/tty input.
-    input::remap_dev_tty_to_stdin();
+    enable_raw_mode().unwrap();
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide).unwrap();
 
-    let stdout = Box::new(MouseTerminal::from(HideCursor::from(
-        AlternateScreen::from(io::stdout()),
-    ))) as Box<dyn std::io::Write>;
-    let raw_stdout = stdout.into_raw_mode().unwrap();
-
-    let mut app = match App::new(&opt, input_string, data_format, input_filename, raw_stdout) {
+    let mut app = match App::new(&opt, input_string, data_format, input_filename, stdout) {
         Ok(jl) => jl,
         Err(err) => {
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, Show, DisableMouseCapture, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
             eprintln!("{err}");
             std::process::exit(1);
         }
     };
 
     app.run(Box::new(input::get_input()));
+    app.restore_terminal();
 }
 
 fn print_pretty_printed_input(input: String, data_format: DataFormat) {

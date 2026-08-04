@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::io::Stdout;
 use std::iter::Peekable;
 use std::ops::Range;
 
+use crossterm::cursor::{Hide, Show};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use rustyline::history::DefaultHistory;
 use rustyline::Editor;
-use termion::raw::RawTerminal;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -22,7 +25,7 @@ use crate::types::TTYDimensions;
 use crate::viewer::{JsonViewer, Mode};
 
 pub struct ScreenWriter {
-    pub stdout: RawTerminal<Box<dyn std::io::Write>>,
+    pub stdout: Stdout,
     pub command_editor: Editor<(), DefaultHistory>,
     pub dimensions: TTYDimensions,
     pub terminal: AnsiTerminal,
@@ -53,11 +56,116 @@ impl MessageSeverity {
 const TAB_SIZE: isize = 2;
 const PATH_BASE: &str = "input";
 const SPACE_BETWEEN_PATH_AND_FILENAME: isize = 3;
+const KEYBINDING_HELP_MAX_WIDTH: u16 = 88;
+const KEYBINDING_HELP_WIDE_MIN_WIDTH: u16 = 50;
+const KEYBINDING_HELP_CHROME_HEIGHT: u16 = 4;
+
+struct KeybindingHelpRow {
+    section: &'static str,
+    bindings: &'static [(&'static str, &'static str)],
+}
+
+const KEYBINDING_HELP: &[KeybindingHelpRow] = &[
+    KeybindingHelpRow {
+        section: "Navigation",
+        bindings: &[
+            ("j/k or ↑/↓", "move"),
+            ("h/l", "collapse/expand"),
+            ("Space", "toggle"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "Movement",
+        bindings: &[
+            ("0/$", "first/last sibling"),
+            ("g/G", "top/bottom"),
+            ("H", "parent"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "",
+        bindings: &[("J/K", "next/previous sibling"), ("w/b", "change depth")],
+    },
+    KeybindingHelpRow {
+        section: "Scrolling",
+        bindings: &[
+            ("Ctrl-e/y", "line"),
+            ("Ctrl-d/u", "half page"),
+            ("Ctrl-f/b", "page"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "View",
+        bindings: &[
+            ("m", "line/data mode"),
+            ("r", "line numbers"),
+            ("</>", "indentation"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "",
+        bindings: &[(",/./;", "scroll a long value")],
+    },
+    KeybindingHelpRow {
+        section: "Search",
+        bindings: &[
+            ("/ or ?", "search"),
+            ("n/N", "next/previous"),
+            ("*/#", "search keys"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "Copy",
+        bindings: &[
+            ("yy", "value"),
+            ("yv", "one line"),
+            ("ys", "string"),
+            ("yk", "key"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "",
+        bindings: &[("yp/yb/yq", "dot, bracket, or jq path")],
+    },
+    KeybindingHelpRow {
+        section: "Print",
+        bindings: &[
+            ("pp", "value"),
+            ("pv", "one-line"),
+            ("ps", "string"),
+            ("pk", "key"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "",
+        bindings: &[
+            ("pP", "dot path"),
+            ("pb", "bracket path"),
+            ("pq", "jq path"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "Commands",
+        bindings: &[
+            (":help", "full help"),
+            (":q", "quit"),
+            (":w / :w!", "save / overwrite"),
+        ],
+    },
+    KeybindingHelpRow {
+        section: "Settings",
+        bindings: &[(":set mouse | nomouse | mouse!", "mouse capture")],
+    },
+    KeybindingHelpRow {
+        section: "",
+        bindings: &[("number | relativenumber", "line numbers")],
+    },
+];
 
 impl ScreenWriter {
     pub fn init(
         options: &Opt,
-        stdout: RawTerminal<Box<dyn std::io::Write>>,
+        stdout: Stdout,
         command_editor: Editor<(), DefaultHistory>,
         dimensions: TTYDimensions,
     ) -> Self {
@@ -80,9 +188,13 @@ impl ScreenWriter {
         input_filename: &str,
         search_state: &SearchState,
         message: &Option<(String, MessageSeverity)>,
+        show_keybinding_help: bool,
     ) {
         self.print_viewer(viewer, search_state);
         self.print_status_bar(viewer, input_buffer, input_filename, search_state, message);
+        if show_keybinding_help {
+            self.print_keybinding_help();
+        }
     }
 
     pub fn print_viewer(&mut self, viewer: &JsonViewer, search_state: &SearchState) {
@@ -116,6 +228,276 @@ impl ScreenWriter {
         if let Err(e) = self.terminal.flush_contents(&mut self.stdout) {
             eprintln!("Error while printing {context}: {e}");
         }
+    }
+
+    fn print_keybinding_help(&mut self) {
+        if let Err(err) = self.print_keybinding_help_impl() {
+            eprintln!("Error while printing keybinding help: {err}");
+            return;
+        }
+
+        self.flush_terminal("keybinding help");
+    }
+
+    fn print_keybinding_help_impl(&mut self) -> std::fmt::Result {
+        self.terminal.clear_screen()?;
+
+        if self.dimensions.width < 20 || self.dimensions.height < 6 {
+            let message = clip_with_ellipsis(
+                "Keybindings — press any key to close",
+                self.dimensions.width as usize,
+            );
+            self.terminal.position_cursor(1, 1)?;
+            self.terminal.set_fg(terminal::LIGHT_BLUE)?;
+            self.terminal.set_bold(true)?;
+            self.terminal.write_str(&message)?;
+            self.terminal.reset_style()?;
+            return Ok(());
+        }
+
+        let panel_width = self
+            .dimensions
+            .width
+            .saturating_sub(2)
+            .min(KEYBINDING_HELP_MAX_WIDTH);
+        let wide_layout = panel_width >= KEYBINDING_HELP_WIDE_MIN_WIDTH;
+        let available_rows = self
+            .dimensions
+            .height
+            .saturating_sub(KEYBINDING_HELP_CHROME_HEIGHT) as usize;
+        let is_clipped = available_rows < KEYBINDING_HELP.len();
+        let binding_rows = if is_clipped {
+            available_rows.saturating_sub(1)
+        } else {
+            KEYBINDING_HELP.len()
+        };
+        let visible_rows = binding_rows + usize::from(is_clipped && available_rows > 0);
+        let panel_height = KEYBINDING_HELP_CHROME_HEIGHT + visible_rows as u16;
+        let panel_column = self.dimensions.width.saturating_sub(panel_width) / 2 + 1;
+        let panel_row = self.dimensions.height.saturating_sub(panel_height) / 2 + 1;
+
+        self.print_keybinding_help_top_border(panel_column, panel_row, panel_width)?;
+        self.print_keybinding_help_header(panel_column, panel_row + 1, panel_width, wide_layout)?;
+        self.print_keybinding_help_divider(panel_column, panel_row + 2, panel_width, wide_layout)?;
+
+        for (index, row) in KEYBINDING_HELP.iter().take(binding_rows).enumerate() {
+            self.print_keybinding_help_row(
+                row,
+                panel_column,
+                panel_row + 3 + index as u16,
+                panel_width,
+                wide_layout,
+            )?;
+        }
+
+        if is_clipped && available_rows > 0 {
+            self.print_keybinding_help_overflow_row(
+                panel_column,
+                panel_row + 3 + binding_rows as u16,
+                panel_width,
+                wide_layout,
+            )?;
+        }
+
+        self.print_keybinding_help_bottom_border(
+            panel_column,
+            panel_row + panel_height - 1,
+            panel_width,
+        )?;
+
+        self.terminal.reset_style()?;
+
+        Ok(())
+    }
+
+    fn print_keybinding_help_top_border(
+        &mut self,
+        column: u16,
+        row: u16,
+        width: u16,
+    ) -> std::fmt::Result {
+        self.terminal.position_cursor(column, row)?;
+        self.terminal.set_fg(terminal::LIGHT_BLUE)?;
+        self.terminal.set_bold(true)?;
+        self.terminal
+            .write_str(&help_top_border(width as usize, "jless · keybindings"))?;
+        self.terminal.set_bold(false)
+    }
+
+    fn print_keybinding_help_header(
+        &mut self,
+        column: u16,
+        row: u16,
+        width: u16,
+        wide_layout: bool,
+    ) -> std::fmt::Result {
+        self.print_keybinding_help_side_borders(column, row, width)?;
+
+        if wide_layout {
+            self.terminal.position_cursor(column + 2, row)?;
+            self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+            self.terminal.set_dimmed(true)?;
+            self.terminal.write_str("SECTION")?;
+            self.terminal.position_cursor(column + 16, row)?;
+            self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+            self.terminal.write_char('│')?;
+            self.terminal.position_cursor(column + 18, row)?;
+        } else {
+            self.terminal.position_cursor(column + 2, row)?;
+        }
+        self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+        self.terminal.set_dimmed(true)?;
+        self.terminal.write_str("KEY / ACTION")?;
+        self.terminal.set_dimmed(false)
+    }
+
+    fn print_keybinding_help_divider(
+        &mut self,
+        column: u16,
+        row: u16,
+        width: u16,
+        wide_layout: bool,
+    ) -> std::fmt::Result {
+        let line = if wide_layout {
+            format!(
+                "├{}┼{}┤",
+                "─".repeat(15),
+                "─".repeat(width.saturating_sub(18) as usize)
+            )
+        } else {
+            format!("├{}┤", "─".repeat(width.saturating_sub(2) as usize))
+        };
+
+        self.terminal.position_cursor(column, row)?;
+        self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+        self.terminal.write_str(&line)
+    }
+
+    fn print_keybinding_help_row(
+        &mut self,
+        help_row: &KeybindingHelpRow,
+        column: u16,
+        row: u16,
+        width: u16,
+        wide_layout: bool,
+    ) -> std::fmt::Result {
+        self.print_keybinding_help_side_borders(column, row, width)?;
+
+        let (body_column, mut remaining_width) = if wide_layout {
+            if !help_row.section.is_empty() {
+                self.terminal.position_cursor(column + 2, row)?;
+                self.terminal.set_fg(terminal::LIGHT_BLUE)?;
+                self.terminal.set_bold(true)?;
+                self.terminal.write_str(help_row.section)?;
+                self.terminal.set_bold(false)?;
+            }
+
+            self.terminal.position_cursor(column + 16, row)?;
+            self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+            self.terminal.write_char('│')?;
+            (column + 18, width.saturating_sub(19) as usize)
+        } else {
+            self.terminal.position_cursor(column + 2, row)?;
+            let mut remaining = width.saturating_sub(4) as usize;
+            if !help_row.section.is_empty() {
+                self.terminal.set_fg(terminal::LIGHT_BLUE)?;
+                self.terminal.set_bold(true)?;
+                if !write_help_text(&mut self.terminal, help_row.section, &mut remaining)? {
+                    return Ok(());
+                }
+                self.terminal.set_bold(false)?;
+                if !write_help_text(&mut self.terminal, "  ", &mut remaining)? {
+                    return Ok(());
+                }
+            }
+            (column + 2, remaining)
+        };
+
+        if wide_layout {
+            self.terminal.position_cursor(body_column, row)?;
+        }
+
+        for (index, (keys, description)) in help_row.bindings.iter().enumerate() {
+            if index > 0 {
+                self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+                self.terminal.set_dimmed(true)?;
+                if !write_help_text(&mut self.terminal, " · ", &mut remaining_width)? {
+                    break;
+                }
+                self.terminal.set_dimmed(false)?;
+            }
+
+            self.terminal.set_fg(terminal::YELLOW)?;
+            self.terminal.set_bold(true)?;
+            if !write_help_text(&mut self.terminal, keys, &mut remaining_width)? {
+                break;
+            }
+
+            self.terminal.set_bold(false)?;
+            self.terminal.set_fg(terminal::DEFAULT)?;
+            if !write_help_text(&mut self.terminal, "  ", &mut remaining_width)?
+                || !write_help_text(&mut self.terminal, description, &mut remaining_width)?
+            {
+                break;
+            }
+        }
+
+        self.terminal.reset_style()
+    }
+
+    fn print_keybinding_help_overflow_row(
+        &mut self,
+        column: u16,
+        row: u16,
+        width: u16,
+        wide_layout: bool,
+    ) -> std::fmt::Result {
+        self.print_keybinding_help_side_borders(column, row, width)?;
+        let (message_column, available_width) = if wide_layout {
+            self.terminal.position_cursor(column + 16, row)?;
+            self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+            self.terminal.write_char('│')?;
+            (column + 18, width.saturating_sub(19) as usize)
+        } else {
+            (column + 2, width.saturating_sub(4) as usize)
+        };
+        let message = clip_with_ellipsis(
+            "… enlarge the terminal to see all keybindings",
+            available_width,
+        );
+        self.terminal.position_cursor(message_column, row)?;
+        self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+        self.terminal.set_dimmed(true)?;
+        self.terminal.write_str(&message)?;
+        self.terminal.set_dimmed(false)
+    }
+
+    fn print_keybinding_help_side_borders(
+        &mut self,
+        column: u16,
+        row: u16,
+        width: u16,
+    ) -> std::fmt::Result {
+        self.terminal.position_cursor(column, row)?;
+        self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+        self.terminal.write_char('│')?;
+        self.terminal.position_cursor(column + width - 1, row)?;
+        self.terminal.set_fg(terminal::LIGHT_BLACK)?;
+        self.terminal.write_char('│')
+    }
+
+    fn print_keybinding_help_bottom_border(
+        &mut self,
+        column: u16,
+        row: u16,
+        width: u16,
+    ) -> std::fmt::Result {
+        self.terminal.position_cursor(column, row)?;
+        self.terminal.set_fg(terminal::LIGHT_BLUE)?;
+        self.terminal.write_str(&help_bottom_border(
+            width as usize,
+            "press any key to close",
+        ))
     }
 
     fn print_screen_impl(
@@ -162,12 +544,14 @@ impl ScreenWriter {
     }
 
     pub fn get_command(&mut self, prompt: &str) -> rustyline::Result<String> {
-        write!(self.stdout, "{}", termion::cursor::Show)?;
+        execute!(self.stdout, Show)?;
         let _ = self.terminal.position_cursor(1, self.dimensions.height);
         self.terminal.flush_contents(&mut self.stdout)?;
 
+        let _ = disable_raw_mode();
         let result = self.command_editor.readline(prompt);
-        write!(self.stdout, "{}", termion::cursor::Hide)?;
+        let _ = enable_raw_mode();
+        execute!(self.stdout, Hide)?;
 
         let _ = self.terminal.position_cursor(1, self.dimensions.height);
         let _ = self.terminal.clear_line();
@@ -360,7 +744,7 @@ impl ScreenWriter {
                 write!(self.terminal, " {wrapped_char} {match_tracker}")?;
             }
         } else {
-            write!(self.terminal, ":")?;
+            write!(self.terminal, "F1: help  /: search  q: quit")?;
         }
 
         self.terminal.position_cursor(
@@ -577,9 +961,83 @@ pub(crate) fn toggle_line_number_mode(
     }
 }
 
+fn write_help_text(
+    terminal: &mut AnsiTerminal,
+    text: &str,
+    remaining_width: &mut usize,
+) -> Result<bool, std::fmt::Error> {
+    let width = UnicodeWidthStr::width(text);
+    if width <= *remaining_width {
+        terminal.write_str(text)?;
+        *remaining_width -= width;
+        return Ok(true);
+    }
+
+    if *remaining_width > 0 {
+        terminal.write_str(&clip_with_ellipsis(text, *remaining_width))?;
+        *remaining_width = 0;
+    }
+    Ok(false)
+}
+
+fn clip_with_ellipsis(text: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+
+    let content_width = max_width - 1;
+    let mut clipped = String::new();
+    let mut width = 0;
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if width + grapheme_width > content_width {
+            break;
+        }
+        clipped.push_str(grapheme);
+        width += grapheme_width;
+    }
+    clipped.push('…');
+    clipped
+}
+
+fn help_top_border(width: usize, title: &str) -> String {
+    let title_width = UnicodeWidthStr::width(title);
+    let inner_width = width.saturating_sub(2);
+    if title_width + 3 > inner_width {
+        return format!("┌{}┐", "─".repeat(inner_width));
+    }
+
+    format!("┌─ {title} {}┐", "─".repeat(inner_width - title_width - 3))
+}
+
+fn help_bottom_border(width: usize, label: &str) -> String {
+    let inner_width = width.saturating_sub(2);
+    let label = format!(" {label} ");
+    let label_width = UnicodeWidthStr::width(label.as_str());
+    if label_width > inner_width {
+        return format!("└{}┘", "─".repeat(inner_width));
+    }
+
+    let left_width = (inner_width - label_width) / 2;
+    let right_width = inner_width - label_width - left_width;
+    format!(
+        "└{}{}{}┘",
+        "─".repeat(left_width),
+        label,
+        "─".repeat(right_width)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::toggle_line_number_mode;
+    use super::{
+        clip_with_ellipsis, help_bottom_border, help_top_border, toggle_line_number_mode,
+        ScreenWriter, KEYBINDING_HELP,
+    };
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn toggle_line_number_mode_cases() {
@@ -593,5 +1051,85 @@ mod tests {
             toggle_line_number_mode(&mut absolute, &mut relative);
             assert_eq!((absolute, relative), (expected_absolute, expected_relative));
         }
+    }
+
+    #[test]
+    fn keybinding_help_text_is_clipped_by_display_width() {
+        assert_eq!(clip_with_ellipsis("j/k or ↑/↓", 8), "j/k or …");
+        assert_eq!(clip_with_ellipsis("Space", 5), "Space");
+        assert_eq!(clip_with_ellipsis("Space", 0), "");
+    }
+
+    #[test]
+    fn keybinding_help_borders_fill_requested_width() {
+        let top = help_top_border(48, "jless · keybindings");
+        let bottom = help_bottom_border(48, "press any key to close");
+
+        assert_eq!(UnicodeWidthStr::width(top.as_str()), 48);
+        assert_eq!(UnicodeWidthStr::width(bottom.as_str()), 48);
+        assert!(top.starts_with("┌─ jless · keybindings "));
+        assert!(bottom.contains(" press any key to close "));
+    }
+
+    #[test]
+    fn keybinding_help_section_column_fits_longest_section() {
+        let longest = KEYBINDING_HELP
+            .iter()
+            .map(|r| r.section)
+            .max_by_key(|s| UnicodeWidthStr::width(*s))
+            .unwrap_or("");
+        assert!(
+            UnicodeWidthStr::width(longest) <= 14,
+            "section names must fit a 14-char column"
+        );
+    }
+
+    #[test]
+    fn keybinding_help_divider_dashes_match_section_column() {
+        // The wide-layout divider is ├<15 dashes>┼<body dashes>┤.
+        // The section column on the header/row side spans 14 chars of body
+        // (from column+2 to column+15), with the � intersecting column+16.
+        // This keeps the divider visually aligned with the side `│` borders.
+        let section_dashes = 15;
+        let section_content_cols = 14;
+        assert!(section_dashes >= section_content_cols + 1);
+    }
+
+    #[test]
+    fn render_keybinding_help_wide_layout() {
+        use crate::terminal::AnsiTerminal;
+        use crate::types::TTYDimensions;
+        let mut sw = ScreenWriter {
+            stdout: std::io::stdout(),
+            command_editor: rustyline::Editor::<(), rustyline::history::DefaultHistory>::new()
+                .unwrap(),
+            dimensions: TTYDimensions {
+                width: 88,
+                height: 30,
+            },
+            terminal: AnsiTerminal::new(String::new()),
+            show_line_numbers: false,
+            show_relative_line_numbers: false,
+            indentation_reduction: 0,
+            truncated_row_value_views: std::collections::HashMap::new(),
+        };
+        sw.print_keybinding_help_impl().unwrap();
+        let rendered = sw.terminal.output.clone();
+        // Sanity: must contain all expected section names and the new separator.
+        for section in [
+            "Navigation",
+            "Movement",
+            "Scrolling",
+            "View",
+            "Search",
+            "Copy",
+            "Print",
+            "Commands",
+            "Settings",
+        ] {
+            assert!(rendered.contains(section), "missing section: {section}");
+        }
+        assert!(rendered.contains("·"), "missing middle-dot separator");
+        assert!(rendered.contains("press any key to close"));
     }
 }

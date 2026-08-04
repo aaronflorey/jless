@@ -12,7 +12,8 @@
 
   q  :q[uit] ^c    Exit jless.
 
-  F1 :h[elp]       Show this help screen.
+  F1                Show the keybinding help overlay.
+  :h[elp]           Show this full help screen.
 
   ^z               Suspend jless.
 
