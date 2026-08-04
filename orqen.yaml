@@ -1,0 +1,11 @@
+agent:
+    - opencode
+scope: project
+skills:
+    - source: https://github.com/jeffallan/claude-skills
+      skills:
+        - cli-developer
+        - rust-engineer
+    - source: https://github.com/apollographql/skills
+      skills:
+        - rust-best-practices
