@@ -181,6 +181,15 @@ impl SearchState {
         }
     }
 
+    // Discards all stored search matches and returns the state to
+    // NotSearching. The matches are byte offsets into the tree's text
+    // buffer, so they become invalid whenever the tree is mutated (e.g.
+    // when a string value is decoded in place).
+    pub fn invalidate(&mut self) {
+        self.matches.clear();
+        self.immediate_state = ImmediateSearchState::NotSearching;
+    }
+
     pub fn jump_to_match(
         &mut self,
         focused_row: Index,

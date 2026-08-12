@@ -809,6 +809,19 @@ impl JsonViewer {
         };
     }
 
+    // If the focused value is a string containing encoded JSON, decode it in
+    // place and move focus to the newly decoded tree. Returns the index of the
+    // new root on success, or an error message if the focused value isn't a
+    // string or doesn't parse as JSON.
+    pub fn decode_focused_string(&mut self) -> Result<Index, String> {
+        let focused_row = self.focused_row;
+        let new_focus = self
+            .flatjson
+            .decode_focused_string(focused_row, crate::jsonparser::parse)?;
+        self.focused_row = new_focus;
+        Ok(new_focus)
+    }
+
     fn scrolloff(&self) -> u16 {
         self.scrolloff_setting.min((self.dimensions.height - 1) / 2)
     }

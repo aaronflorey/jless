@@ -108,6 +108,10 @@
             of the string, with all escape sequences, except control characters,
             unescaped.
 
+  d       When the currently focused value is a string whose contents are valid
+            JSON (e.g. a string containing an escaped object), decode the
+            contents and replace the string in the tree with the decoded JSON.
+
   yk pk   Copy/print the object key on the currently focused line. When in data
             mode this will not include quotes around the key if the key is a
             valid JavaScript identifier.

@@ -498,6 +498,21 @@ impl App {
                         Key::End => Some(Action::FocusBottom),
                         Key::Char('%') => Some(Action::FocusMatchingPair),
                         Key::Char('m') => Some(Action::ToggleMode),
+                        Key::Char('d') => {
+                            match self.viewer.decode_focused_string() {
+                                Ok(_) => {
+                                    // Search matches are byte offsets into the
+                                    // text buffer, which the decode just changed,
+                                    // so they're now stale.
+                                    self.search_state.invalidate();
+                                    self.set_info_message("Decoded JSON string".to_string());
+                                }
+                                Err(err) => {
+                                    self.set_error_message(format!("Unable to decode: {err}"));
+                                }
+                            }
+                            None
+                        }
                         Key::Char('r') => {
                             crate::screenwriter::toggle_line_number_mode(
                                 &mut self.screen_writer.show_line_numbers,

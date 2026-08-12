@@ -13,9 +13,9 @@ struct JsonParser<'a> {
     peeked_token: Option<Option<JsonToken>>,
 }
 
-pub fn parse(json: String) -> Result<(Vec<Row>, String, usize), String> {
+pub fn parse(json: &str) -> Result<(Vec<Row>, String, usize), String> {
     let mut parser = JsonParser {
-        tokenizer: JsonToken::lexer(&json),
+        tokenizer: JsonToken::lexer(json),
         parents: vec![],
         rows: vec![],
         pretty_printed: String::new(),
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn test_row_ranges() {
         //            0 2    7  10   15    21   26    32     39 42
-        let json = r#"{ "a": 1, "b": true, "c": null, "ddd": [] }"#.to_owned();
+        let json = r#"{ "a": 1, "b": true, "c": null, "ddd": [] }"#;
         let (rows, _, _) = parse(json).unwrap();
 
         assert_eq!(rows[0].range, 0..43); // Object
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(rows[5].range, 42..43); // }
 
         //            01   5        14     21 23
-        let json = r#"[14, "apple", false, {}]"#.to_owned();
+        let json = r#"[14, "apple", false, {}]"#;
         let (rows, _, _) = parse(json).unwrap();
 
         assert_eq!(rows[0].range, 0..24); // Array
@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(rows[5].range, 23..24); // ]
 
         //            01 3      10     17    23  27   32   37 40    46   51
-        let json = r#"[{ "abc": "str", "de": 14, "f": null }, true, false]"#.to_owned();
+        let json = r#"[{ "abc": "str", "de": 14, "f": null }, true, false]"#;
         let (rows, _, _) = parse(json).unwrap();
 
         assert_eq!(rows[0].range, 0..52); // Array
@@ -492,8 +492,7 @@ mod tests {
                 true // array comment
               ]
             }
-        "#}
-        .to_owned();
+        "#};
 
         let (_, pretty_printed, max_depth) = parse(json).unwrap();
 

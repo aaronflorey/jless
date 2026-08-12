@@ -137,6 +137,10 @@ const KEYBINDING_HELP: &[KeybindingHelpRow] = &[
         ],
     },
     KeybindingHelpRow {
+        section: "Decode",
+        bindings: &[("d", "decode JSON string")],
+    },
+    KeybindingHelpRow {
         section: "",
         bindings: &[
             ("pP", "dot path"),

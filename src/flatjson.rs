@@ -736,13 +736,242 @@ impl Value {
 }
 
 pub fn parse_top_level_json(json: String) -> Result<FlatJson, String> {
-    let (rows, pretty, depth) = jsonparser::parse(json)?;
+    let (rows, pretty, depth) = jsonparser::parse(&json)?;
     Ok(FlatJson(rows, pretty, depth))
 }
 
 pub fn parse_top_level_yaml(yaml: String) -> Result<FlatJson, String> {
     let (rows, pretty, depth) = yamlparser::parse(yaml)?;
     Ok(FlatJson(rows, pretty, depth))
+}
+
+pub type ParseResult = (Vec<Row>, String, usize);
+
+impl FlatJson {
+    // If the row at `index` is a string whose unescaped contents are valid
+    // JSON, parse the contents and replace the row in place with the parsed
+    // tree, keeping the same key (for object values) and re-linking the tree
+    // so that all indices, sibling links, container links, and byte ranges
+    // remain consistent. Returns the index of the new root of the spliced
+    // tree.
+    //
+    // The parse function is passed in so that the JSON or YAML parser can be
+    // used, depending on the data format of the document.
+    pub fn decode_focused_string(
+        &mut self,
+        index: Index,
+        parse: fn(&str) -> Result<ParseResult, String>,
+    ) -> Result<Index, String> {
+        let row = &self[index];
+        if !row.is_string() {
+            return Err("Current value is not a string".to_string());
+        }
+
+        let range = row.range.clone();
+        if range.len() < 2 {
+            return Err("Current value is not a valid string".to_string());
+        }
+
+        // The range includes the quotes, so we skip them to get the string contents.
+        let string_value = &self.1[(range.start + 1)..(range.end - 1)];
+
+        let unescaped = crate::jsonstringunescaper::safe_unescape_json_string(string_value)
+            .map_err(|err| format!("{err}"))?;
+
+        let (sub_rows, sub_pretty, sub_depth) = parse(&unescaped)?;
+        if sub_rows.is_empty() || sub_rows[0].next_sibling.is_some() {
+            return Err("Decoded value must contain exactly one top-level value".to_string());
+        }
+
+        let old_range_start = range.start;
+        let old_len = range.len();
+
+        let parent = self[index].parent;
+        let prev_sibling = self[index].prev_sibling;
+        let next_sibling = self[index].next_sibling;
+        let depth = self[index].depth;
+        let index_in_parent = self[index].index_in_parent;
+        let key_range = self[index].key_range.clone();
+
+        // Rebase the parsed subtree rows onto the position of the old string
+        // row. The parsed subtree is a fresh arena starting at index 0, and we
+        // place it at indices `index..=index+delta` in this tree, so every
+        // subtree-local index is shifted by `index` exactly once. The first
+        // row of the subtree takes over the old row's parent, sibling links,
+        // depth, index_in_parent, and key.
+        let delta = sub_rows.len() - 1;
+        let base = index;
+        let mut new_sub_rows: Vec<Row> = Vec::with_capacity(sub_rows.len());
+        for mut sub_row in sub_rows {
+            sub_row.parent = match sub_row.parent {
+                OptionIndex::Index(p) => OptionIndex::Index(p + base),
+                OptionIndex::Nil => OptionIndex::Nil,
+            };
+            sub_row.prev_sibling = match sub_row.prev_sibling {
+                OptionIndex::Index(p) => OptionIndex::Index(p + base),
+                OptionIndex::Nil => OptionIndex::Nil,
+            };
+            sub_row.next_sibling = match sub_row.next_sibling {
+                OptionIndex::Index(p) => OptionIndex::Index(p + base),
+                OptionIndex::Nil => OptionIndex::Nil,
+            };
+            sub_row.depth += depth;
+
+            // Shift the byte ranges: the parsed subtree's pretty-printed text
+            // is placed starting at the old string's position in the buffer.
+            sub_row.range.start += old_range_start;
+            sub_row.range.end += old_range_start;
+            if let Some(key_range) = &mut sub_row.key_range {
+                key_range.start += old_range_start;
+                key_range.end += old_range_start;
+            }
+
+            match &mut sub_row.value {
+                Value::OpenContainer {
+                    first_child,
+                    close_index,
+                    ..
+                } => {
+                    *first_child += base;
+                    *close_index += base;
+                }
+                Value::CloseContainer {
+                    last_child,
+                    open_index,
+                    ..
+                } => {
+                    *last_child += base;
+                    *open_index += base;
+                }
+                _ => {}
+            }
+
+            new_sub_rows.push(sub_row);
+        }
+        // The subtree root keeps the old string row's identity: its parent,
+        // sibling links, index within the parent, and key. Its following
+        // sibling moved because the splice adds rows before it.
+        {
+            let root = &mut new_sub_rows[0];
+            root.parent = parent;
+            root.prev_sibling = prev_sibling;
+            root.next_sibling = shift_option_index(next_sibling, index, delta);
+            root.index_in_parent = index_in_parent;
+            root.key_range = key_range;
+        }
+
+        let root_index = index;
+        let last_new_index = index + delta;
+
+        // Replace the single string row with the parsed subtree.
+        self.0.splice(index..=index, new_sub_rows);
+
+        // Now shift all pre-existing indices that point past the splice
+        // point. Rows before the splice point may still reference rows after
+        // it (e.g. a container's close_index), so we walk the whole tree.
+        // Do not touch the newly spliced rows: their local links were rebased
+        // above, and shifting them again corrupts nested containers.
+        for (i, row) in self.0.iter_mut().enumerate() {
+            let in_subtree = i >= index && i <= last_new_index;
+            if in_subtree {
+                continue;
+            }
+            row.parent = shift_option_index(row.parent, index, delta);
+            row.prev_sibling = shift_option_index(row.prev_sibling, index, delta);
+            row.next_sibling = shift_option_index(row.next_sibling, index, delta);
+            match &mut row.value {
+                Value::OpenContainer {
+                    first_child,
+                    close_index,
+                    ..
+                } => {
+                    *first_child = shift_index(*first_child, index, delta);
+                    *close_index = shift_index(*close_index, index, delta);
+                }
+                Value::CloseContainer {
+                    last_child,
+                    open_index,
+                    ..
+                } => {
+                    *last_child = shift_index(*last_child, index, delta);
+                    *open_index = shift_index(*open_index, index, delta);
+                }
+                _ => {}
+            }
+        }
+
+        // Indices equal to `index` intentionally remain unchanged: they now
+        // identify the new subtree root. This preserves the parser's sibling
+        // semantics, where siblings always point to a value's root/opening
+        // row rather than its closing row.
+
+        // Shift ranges for text after the splice and extend ranges that span
+        // it. In particular, ancestor container ranges begin before the
+        // decoded string but end after it.
+        let bytes_delta = sub_pretty.len() as isize - old_len as isize;
+        if bytes_delta != 0 {
+            let old_range_end = old_range_start + old_len;
+            for (i, row) in self.0.iter_mut().enumerate() {
+                if i >= index && i <= last_new_index {
+                    continue;
+                }
+
+                if row.range.start >= old_range_end {
+                    shift_range(&mut row.range, bytes_delta);
+                } else if row.range.end >= old_range_end {
+                    shift_range_end(&mut row.range, bytes_delta);
+                }
+                if let Some(key_range) = &mut row.key_range {
+                    if key_range.start >= old_range_end {
+                        shift_range(key_range, bytes_delta);
+                    } else if key_range.end >= old_range_end {
+                        shift_range_end(key_range, bytes_delta);
+                    }
+                }
+            }
+        }
+
+        // Splice the parsed text into the buffer at the old string's position.
+        self.1.replace_range(range, &sub_pretty);
+
+        // Update max depth.
+        self.2 = self.2.max(depth + sub_depth);
+
+        Ok(root_index)
+    }
+}
+
+fn shift_option_index(index: OptionIndex, pivot: usize, delta: usize) -> OptionIndex {
+    match index {
+        OptionIndex::Index(i) if i > pivot => OptionIndex::Index(i + delta),
+        other => other,
+    }
+}
+
+fn shift_index(index: usize, pivot: usize, delta: usize) -> usize {
+    if index > pivot {
+        index + delta
+    } else {
+        index
+    }
+}
+
+fn shift_range(range: &mut Range<usize>, delta: isize) {
+    if delta >= 0 {
+        range.start += delta as usize;
+        range.end += delta as usize;
+    } else {
+        range.start -= (-delta) as usize;
+        range.end -= (-delta) as usize;
+    }
+}
+
+fn shift_range_end(range: &mut Range<usize>, delta: isize) {
+    if delta >= 0 {
+        range.end += delta as usize;
+    } else {
+        range.end -= (-delta) as usize;
+    }
 }
 
 #[cfg(test)]
@@ -1238,5 +1467,225 @@ mod tests {
 
         const PRETTY_NESTED_OBJ: &str = "{\n  \"8\": false\n}\n";
         assert_eq!(PRETTY_NESTED_OBJ, fj.pretty_printed_value(7).unwrap());
+    }
+
+    #[test]
+    fn test_decode_focused_string_object_value() {
+        //    0                 16
+        let mut fj =
+            parse_top_level_json(r#"{"sub-data": "{\"foo\": \"bar\"}"}"#.to_owned()).unwrap();
+
+        // The string is at index 1.
+        assert!(fj[1].is_string());
+        assert_eq!(fj[1].key_range, Some(2..12)); // "sub-data"
+
+        let new_index = fj.decode_focused_string(1, jsonparser::parse).unwrap();
+        assert_eq!(new_index, 1);
+
+        // The decoded value is an object under the same key.
+        assert!(fj[1].is_opening_of_container());
+        assert_eq!(fj[1].key_range, Some(2..12));
+        assert_eq!(fj[1].parent, OptionIndex::Index(0));
+        assert_eq!(fj[1].index_in_parent, 0);
+        assert_eq!(fj[1].first_child(), OptionIndex::Index(2));
+
+        // "foo": "bar" is the only member.
+        assert_eq!(fj[2].key_range, Some(16..21)); // "foo"
+        assert_eq!(fj[2].range, 23..28); // "bar"
+        assert!(fj[2].is_string());
+
+        // The object closes at the right place.
+        assert_eq!(fj[1].pair_index(), OptionIndex::Index(3));
+        assert!(matches!(
+            fj[3].value,
+            Value::CloseContainer {
+                container_type: ContainerType::Object,
+                ..
+            }
+        ));
+
+        // The tree still round-trips to the same structure.
+        let path = fj
+            .build_path_to_node(crate::flatjson::PathType::Bracket, 2)
+            .unwrap();
+        assert_eq!(path, r#"["sub-data"]["foo"]"#);
+
+        // Navigation still works.
+        assert_visited_rows(&fj, vec![1, 2, 3, 4, NIL]);
+    }
+
+    #[test]
+    fn test_decode_focused_string_scalar() {
+        let mut fj = parse_top_level_json(r#"{"a": "42"}"#.to_owned()).unwrap();
+        assert!(fj[1].is_string());
+
+        let new_index = fj.decode_focused_string(1, jsonparser::parse).unwrap();
+        assert_eq!(new_index, 1);
+        assert!(matches!(fj[1].value, Value::Number));
+        assert_eq!(&fj.1[fj[1].range.clone()], "42");
+        assert_eq!(fj[1].key_range, Some(2..5)); // "a"
+    }
+
+    #[test]
+    fn test_decode_focused_string_not_a_string() {
+        let mut fj = parse_top_level_json(r#"{"a": 42}"#.to_owned()).unwrap();
+        assert!(matches!(fj[1].value, Value::Number));
+
+        let err = fj.decode_focused_string(1, jsonparser::parse).unwrap_err();
+        assert_eq!(err, "Current value is not a string");
+    }
+
+    #[test]
+    fn test_decode_focused_string_invalid_json() {
+        let mut fj = parse_top_level_json(r#"{"a": "hello"}"#.to_owned()).unwrap();
+        assert!(fj[1].is_string());
+
+        let err = fj.decode_focused_string(1, jsonparser::parse).unwrap_err();
+        assert!(
+            err.contains("Unexpected"),
+            "expected a parse error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_decode_focused_string_twice() {
+        // The decoded value is itself a JSON string that contains JSON.
+        let mut fj = parse_top_level_json(r#"{"a": "{\"b\": \"[1, 2]\"}"}"#.to_owned()).unwrap();
+
+        // First decode turns the outer string into an object.
+        fj.decode_focused_string(1, jsonparser::parse).unwrap();
+        assert!(fj[1].is_opening_of_container());
+        assert!(fj[2].is_string()); // "b": "[1, 2]"
+
+        // Second decode turns the inner string into an array.
+        fj.decode_focused_string(2, jsonparser::parse).unwrap();
+        assert!(fj[2].is_opening_of_container());
+        assert_eq!(fj[2].first_child(), OptionIndex::Index(3));
+        assert!(matches!(fj[3].value, Value::Number));
+        assert_eq!(&fj.1[fj[3].range.clone()], "1");
+        assert!(matches!(fj[4].value, Value::Number));
+        assert_eq!(&fj.1[fj[4].range.clone()], "2");
+    }
+
+    #[test]
+    fn test_decode_focused_string_empty_container() {
+        // Decode a string that is the only child of an array into an empty object.
+        let mut fj = parse_top_level_json(r#"[ "{}" ]"#.to_owned()).unwrap();
+        // 0=open-arr 1=string 2=close-arr
+        assert!(fj[1].is_string());
+
+        fj.decode_focused_string(1, jsonparser::parse).unwrap();
+        // The string becomes an empty object: 0=open-arr 1=empty-obj 2=close-arr
+        assert!(matches!(fj[1].value, Value::EmptyObject));
+        assert_eq!(fj[0].first_child(), OptionIndex::Index(1));
+        assert_eq!(fj[2].last_child(), OptionIndex::Index(1));
+        assert_eq!(fj[0].pair_index(), OptionIndex::Index(2));
+    }
+
+    #[test]
+    fn test_decode_focused_string_top_level() {
+        // A top-level string that decodes to a number.
+        let mut fj = parse_top_level_json(r#""42""#.to_owned()).unwrap();
+        // 0=string
+        assert!(fj[0].is_string());
+
+        fj.decode_focused_string(0, jsonparser::parse).unwrap();
+        assert!(matches!(fj[0].value, Value::Number));
+        assert_eq!(fj.0.len(), 1);
+        assert_eq!(&fj.1[fj[0].range.clone()], "42");
+    }
+
+    #[test]
+    fn test_decode_focused_string_first_last_sibling() {
+        // {"a": "1", "b": "[2, 3]", "c": "4"}
+        //  0=open 1="a":"1" 2="b":"[2, 3]" 3="c":"4" 4=close
+        let mut fj =
+            parse_top_level_json(r#"{"a": "1", "b": "[2, 3]", "c": "4"}"#.to_owned()).unwrap();
+
+        // Decode the middle value ("b").
+        fj.decode_focused_string(2, jsonparser::parse).unwrap();
+        assert!(fj[2].is_opening_of_container());
+        // Sibling links are preserved.
+        assert_eq!(fj[1].next_sibling, OptionIndex::Index(2));
+        assert_eq!(fj[2].next_sibling, OptionIndex::Index(6)); // "c"
+        assert_eq!(fj[6].prev_sibling, OptionIndex::Index(2)); // "c" prev is decoded root
+                                                               // "a" and "c" still point to their own values.
+        assert_eq!(fj[1].key_range, Some(2..5)); // "a"
+        assert_eq!(fj[6].key_range, Some(25..28)); // "c"
+
+        // Decode the first value ("a").
+        fj.decode_focused_string(1, jsonparser::parse).unwrap();
+        assert!(matches!(fj[1].value, Value::Number));
+        assert_eq!(fj[0].first_child(), OptionIndex::Index(1));
+
+        // Decode the last value ("c").
+        fj.decode_focused_string(6, jsonparser::parse).unwrap();
+        assert!(matches!(fj[6].value, Value::Number));
+        assert_eq!(fj[7].last_child(), OptionIndex::Index(6)); // object close's last is "c"
+    }
+
+    #[test]
+    fn test_decode_focused_string_rebases_nested_container_links_once() {
+        let mut fj = parse_top_level_json(
+            r#"{"before": 0, "decoded": "{\"nested\": [1, 2], \"tail\": 3}", "after": 4}"#
+                .to_owned(),
+        )
+        .unwrap();
+
+        fj.decode_focused_string(2, jsonparser::parse).unwrap();
+
+        // The inserted object has an array child and a following primitive.
+        // These links are subtree-local, so a second rebase would take them
+        // out of bounds.
+        assert_eq!(fj[2].first_child(), OptionIndex::Index(3));
+        assert_eq!(fj[2].pair_index(), OptionIndex::Index(8));
+        assert_eq!(fj[3].parent, OptionIndex::Index(2));
+        assert_eq!(fj[3].first_child(), OptionIndex::Index(4));
+        assert_eq!(fj[3].pair_index(), OptionIndex::Index(6));
+        assert_eq!(fj[4].next_sibling, OptionIndex::Index(5));
+        assert_eq!(fj[5].prev_sibling, OptionIndex::Index(4));
+        assert_eq!(fj[3].next_sibling, OptionIndex::Index(7));
+        assert_eq!(fj[7].prev_sibling, OptionIndex::Index(3));
+
+        // Outer siblings refer to the decoded value's root, not its closing
+        // row, which makes collapsed-value traversal skip the whole subtree.
+        assert_eq!(fj[2].next_sibling, OptionIndex::Index(9));
+        assert_eq!(fj[9].prev_sibling, OptionIndex::Index(2));
+        fj.collapse(2);
+        assert_eq!(fj.next_visible_row(2), OptionIndex::Index(9));
+        assert_eq!(
+            fj.pretty_printed_value(2).unwrap(),
+            "{\n  \"nested\": [\n    1,\n    2\n  ],\n  \"tail\": 3\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_decode_focused_string_updates_ancestor_ranges() {
+        let mut fj = parse_top_level_json(r#"[{"target": "[1, 2]"}]"#.to_owned()).unwrap();
+
+        fj.decode_focused_string(2, jsonparser::parse).unwrap();
+
+        assert_eq!(&fj.1[fj[0].range.clone()], r#"[{ "target": [1, 2] }]"#);
+        assert_eq!(&fj.1[fj[1].range.clone()], r#"{ "target": [1, 2] }"#);
+        assert_eq!(fj[0].range.end, fj.1.len());
+        assert_eq!(fj[1].range.end, fj.1.len() - 1);
+    }
+
+    #[test]
+    fn test_decode_focused_string_rejects_multiple_top_level_values_without_mutating() {
+        let mut fj = parse_top_level_json(r#"{"target": "1\n2"}"#.to_owned()).unwrap();
+        let rows_before = format!("{:?}", fj.0);
+        let pretty_before = fj.1.clone();
+        let depth_before = fj.2;
+
+        let err = fj.decode_focused_string(1, jsonparser::parse).unwrap_err();
+
+        assert_eq!(
+            err,
+            "Decoded value must contain exactly one top-level value"
+        );
+        assert_eq!(format!("{:?}", fj.0), rows_before);
+        assert_eq!(fj.1, pretty_before);
+        assert_eq!(fj.2, depth_before);
     }
 }
