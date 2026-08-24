@@ -32,3 +32,13 @@
 
 - Release steps live in `RELEASE_CHECKLIST.md`; releases also require updating `CHANGELOG.md` and `Cargo.toml`.
 - The public website is **not** in this checkout; README and release docs say website updates happen on the separate `website` branch.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked as local markdown files under `.scratch/`. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Domain docs use a single-context layout. See `docs/agents/domain.md`.
