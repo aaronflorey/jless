@@ -15,9 +15,10 @@ pub enum DataFormat {
 #[command(name = "jless", version)]
 pub struct Opt {
     /// Input file. jless will read from stdin if no input file is
-    /// provided, or '-' is specified. If a filename is provided, jless
-    /// will check the extension to determine what the input format is,
-    /// and by default will assume JSON. Can specify input format
+    /// provided, or '-' is specified. When stdout is a terminal, stdin is
+    /// buffered through EOF before the interactive viewer starts. If a
+    /// filename is provided, jless checks the extension to determine the
+    /// input format and assumes JSON by default. Specify the format
     /// explicitly using --json or --yaml.
     pub input: Option<PathBuf>,
 

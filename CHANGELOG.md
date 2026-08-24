@@ -2,6 +2,9 @@ main
 ====
 
 Improvements:
+- Add exact `:goto` path jumps, depth-based `:fold`, and `[`/`]` jump history.
+- Send `ps` string output through `less`, with a direct-print fallback.
+- Open the interactive viewer for finite stdin pipes when stdout is a TTY.
 - [Issue #143]: `ctrl-z` will now send jless to the background
 - `:w[rite] <file>` and `:w[rite]! <file>` can be used to write the
   current input to a file

@@ -55,16 +55,23 @@
   g         *  Focus the first line in the input if no count is given. If a
                  count is given, focus that line number. If the line isn't
                  visible, focus the last visible line before it.
-  G         *  Focus the last  line in the input if no count is given. If a
-                 count is given, focus that line number, expanding any of its
-                 parent nodes if necessary.
+   G         *  Focus the last  line in the input if no count is given. If a
+                  count is given, focus that line number, expanding any of its
+                  parent nodes if necessary.
+
+   [                 Focus the previous location recorded by an explicit jump.
+   ]                 Focus the next location recorded by an explicit jump.
 
   c            Shallow collapse the focused node and all its siblings.
   C            Deeply  collapse the focused node and all its siblings.
   e            Shallow expand   the focused node and all its siblings.
   E            Deeply  expand   the focused node and all its siblings.
 
-  Space        Toggle the collapsed state of the currently focused node.
+   Space        Toggle the collapsed state of the currently focused node.
+
+   :fold N      Expand containers above depth N and collapse non-empty
+                containers at or below depth N. :fold 0 collapses top-level
+                containers.
 
                                     [1mSCROLLING[0m
 
@@ -104,9 +111,10 @@
             on the key/value pair of an object, this will [4mnot[0m include the key.
   yv pv   Copy/print the currently focused value, like yy/pp, but "nicely"
              printed on one line with spaces instead of pretty printed.
-  ys ps   When the currently focused value is a string, copy/print the contents
-            of the string, with all escape sequences, except control characters,
-            unescaped.
+   ys       Copy the contents of a focused string, with all escape sequences,
+             except control characters, unescaped.
+   ps       Display the contents of a focused string through the pager, with all
+             escape sequences, except control characters, unescaped.
 
   d       When the currently focused value is a string whose contents are valid
             JSON (e.g. a string containing an escaped object), decode the
@@ -127,9 +135,10 @@
 
                                     [1mWRITING[0m
 
-  :w[rite]  <name>   Write the input JSON to a file.
-  :w[rite]! <name>   Write the input JSON to a file, even if the file already
-                       exists.
+   :w[rite]  <name>   Write the input JSON to a file.
+   :w[rite]! <name>   Write the input JSON to a file, even if the file already
+                        exists.
+   :goto <path>       Focus the exact path, with or without the leading "input".
 
                                      [1mSEARCH[0m
 

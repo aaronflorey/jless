@@ -87,6 +87,8 @@ enum WriteFormat {
 enum Command {
     Quit,
     Help,
+    Goto(String),
+    Fold(String),
     SetShowLineNumber(Option<bool>),
     SetShowRelativeLineNumber(Option<bool>),
     SetMouseCapture(Option<bool>),
@@ -96,6 +98,12 @@ enum Command {
         write_format: WriteFormat,
     },
     Unknown,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HistoryDirection {
+    Back,
+    Forward,
 }
 
 // Help contents that we pipe to less.
@@ -427,6 +435,21 @@ impl App {
                             jumped_to_search_match = true;
                             self.jump_to_search_match(JumpDirection::Prev, count)
                         }
+                        key if Self::history_direction(key).is_some() => {
+                            let direction = Self::history_direction(key).unwrap();
+                            let available = match direction {
+                                HistoryDirection::Back => self.viewer.go_back(),
+                                HistoryDirection::Forward => self.viewer.go_forward(),
+                            };
+                            if !available {
+                                let message = match direction {
+                                    HistoryDirection::Back => "No previous location",
+                                    HistoryDirection::Forward => "No next location",
+                                };
+                                self.set_warning_message(message.to_string());
+                            }
+                            None
+                        }
                         Key::Char('g') => match self.maybe_parse_input_buffer_as_number() {
                             None => Some(Action::FocusTop),
                             Some(n) => Some(Action::JumpTo {
@@ -538,25 +561,67 @@ impl App {
                             if let Some(command) = self.readline(":", "command") {
                                 match Self::parse_command(&command) {
                                     Command::Quit => break,
-                                    Command::Help => self.show_help(),
+                                    Command::Help => {
+                                        self.show_help();
+                                        None
+                                    }
+                                    Command::Goto(path) => {
+                                        if path.is_empty() {
+                                            self.set_warning_message(
+                                                "Usage: :goto <path>".to_string(),
+                                            );
+                                            None
+                                        } else if let Some(line) =
+                                            self.viewer.flatjson.find_index_by_path(&path)
+                                        {
+                                            Some(Action::JumpTo {
+                                                line,
+                                                make_visible: true,
+                                            })
+                                        } else {
+                                            self.set_warning_message(format!(
+                                                "No matching path: {path}"
+                                            ));
+                                            None
+                                        }
+                                    }
+                                    Command::Fold(depth) => match depth.trim().parse::<usize>() {
+                                        Ok(depth) => {
+                                            self.viewer.fold(depth);
+                                            None
+                                        }
+                                        Err(_) => {
+                                            self.set_warning_message(if depth.trim().is_empty() {
+                                                "Usage: :fold <non-negative-depth>".to_string()
+                                            } else {
+                                                format!("Invalid fold depth: {depth}")
+                                            });
+                                            None
+                                        }
+                                    },
                                     Command::SetShowLineNumber(Some(new_val)) => {
-                                        self.screen_writer.show_line_numbers = new_val
+                                        self.screen_writer.show_line_numbers = new_val;
+                                        None
                                     }
                                     Command::SetShowLineNumber(None) => {
                                         self.screen_writer.show_line_numbers =
-                                            !self.screen_writer.show_line_numbers
+                                            !self.screen_writer.show_line_numbers;
+                                        None
                                     }
                                     Command::SetShowRelativeLineNumber(Some(new_val)) => {
-                                        self.screen_writer.show_relative_line_numbers = new_val
+                                        self.screen_writer.show_relative_line_numbers = new_val;
+                                        None
                                     }
                                     Command::SetShowRelativeLineNumber(None) => {
                                         self.screen_writer.show_relative_line_numbers =
-                                            !self.screen_writer.show_relative_line_numbers
+                                            !self.screen_writer.show_relative_line_numbers;
+                                        None
                                     }
                                     Command::SetMouseCapture(new_value) => {
                                         let enabled =
                                             new_value.unwrap_or(!self.mouse_capture_enabled);
                                         self.set_mouse_capture(enabled);
+                                        None
                                     }
                                     Command::WriteFile {
                                         filename,
@@ -568,16 +633,18 @@ impl App {
                                             overwrite_existing,
                                             write_format,
                                         );
+                                        None
                                     }
                                     Command::Unknown => {
                                         self.set_warning_message(format!(
                                             "Unknown command: {command}"
                                         ));
+                                        None
                                     }
                                 }
+                            } else {
+                                None
                             }
-
-                            None
                         }
                         _ => {
                             eprint!("{BELL}\r");
@@ -850,46 +917,77 @@ impl App {
     }
 
     fn parse_command(command: &str) -> Command {
-        let args: Vec<&str> = command.split(" ").filter(|s| !s.is_empty()).collect();
+        let mut parts = command.trim_start().splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let argument = parts.next().unwrap_or("").trim_start();
 
-        match args.as_slice() {
-            ["h" | "help"] => Command::Help,
-            ["q" | "quit" | "quit()" | "exit" | "exit()"] => Command::Quit,
-            ["set", arg] => match *arg {
-                "number" => Command::SetShowLineNumber(Some(true)),
-                "number!" => Command::SetShowLineNumber(None),
-                "nonumber" => Command::SetShowLineNumber(Some(false)),
-                "relativenumber" => Command::SetShowRelativeLineNumber(Some(true)),
-                "relativenumber!" => Command::SetShowRelativeLineNumber(None),
-                "norelativenumber" => Command::SetShowRelativeLineNumber(Some(false)),
-                "mouse" => Command::SetMouseCapture(Some(true)),
-                "mouse!" => Command::SetMouseCapture(None),
-                "nomouse" => Command::SetMouseCapture(Some(false)),
+        match name {
+            "h" | "help" if argument.is_empty() => Command::Help,
+            "q" | "quit" | "quit()" | "exit" | "exit()" if argument.is_empty() => Command::Quit,
+            "goto" => Command::Goto(argument.to_string()),
+            "fold" => Command::Fold(argument.to_string()),
+            "set" => match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [arg] => match *arg {
+                    "number" => Command::SetShowLineNumber(Some(true)),
+                    "number!" => Command::SetShowLineNumber(None),
+                    "nonumber" => Command::SetShowLineNumber(Some(false)),
+                    "relativenumber" => Command::SetShowRelativeLineNumber(Some(true)),
+                    "relativenumber!" => Command::SetShowRelativeLineNumber(None),
+                    "norelativenumber" => Command::SetShowRelativeLineNumber(Some(false)),
+                    "mouse" => Command::SetMouseCapture(Some(true)),
+                    "mouse!" => Command::SetMouseCapture(None),
+                    "nomouse" => Command::SetMouseCapture(Some(false)),
+                    _ => Command::Unknown,
+                },
                 _ => Command::Unknown,
             },
-            ["w" | "write", filename] => Command::WriteFile {
-                filename: filename.to_string(),
-                overwrite_existing: false,
-                write_format: WriteFormat::Json,
+            "w" | "write" => match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [filename] => Command::WriteFile {
+                    filename: filename.to_string(),
+                    overwrite_existing: false,
+                    write_format: WriteFormat::Json,
+                },
+                _ => Command::Unknown,
             },
-            ["w!" | "write!", filename] => Command::WriteFile {
-                filename: filename.to_string(),
-                overwrite_existing: true,
-                write_format: WriteFormat::Json,
+            "w!" | "write!" => match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [filename] => Command::WriteFile {
+                    filename: filename.to_string(),
+                    overwrite_existing: true,
+                    write_format: WriteFormat::Json,
+                },
+                _ => Command::Unknown,
             },
             #[cfg(feature = "sexp")]
-            ["ws" | "writesexp", filename] => Command::WriteFile {
-                filename: filename.to_string(),
-                overwrite_existing: false,
-                write_format: WriteFormat::Sexp,
-            },
+            "ws" | "writesexp" => {
+                match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [filename] => Command::WriteFile {
+                        filename: filename.to_string(),
+                        overwrite_existing: false,
+                        write_format: WriteFormat::Sexp,
+                    },
+                    _ => Command::Unknown,
+                }
+            }
             #[cfg(feature = "sexp")]
-            ["ws!" | "writesexp!", filename] => Command::WriteFile {
-                filename: filename.to_string(),
-                overwrite_existing: true,
-                write_format: WriteFormat::Sexp,
-            },
+            "ws!" | "writesexp!" => {
+                match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [filename] => Command::WriteFile {
+                        filename: filename.to_string(),
+                        overwrite_existing: true,
+                        write_format: WriteFormat::Sexp,
+                    },
+                    _ => Command::Unknown,
+                }
+            }
             _ => Command::Unknown,
+        }
+    }
+
+    fn history_direction(key: Key) -> Option<HistoryDirection> {
+        match key {
+            Key::Char('[') => Some(HistoryDirection::Back),
+            Key::Char(']') => Some(HistoryDirection::Forward),
+            _ => None,
         }
     }
 
@@ -1044,6 +1142,47 @@ impl App {
     fn print_content(&mut self, content_target: ContentTarget) -> bool {
         match self.get_content_target_data(content_target) {
             Ok(content) => {
+                if matches!(content_target, ContentTarget::String) {
+                    let _ = disable_raw_mode();
+                    let _ = execute!(
+                        self.screen_writer.stdout,
+                        LeaveAlternateScreen,
+                        DisableMouseCapture,
+                        Show
+                    );
+
+                    let pager_succeeded = match std::process::Command::new("less")
+                        .arg("-r")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::inherit())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            let wrote_content = match child.stdin.as_mut() {
+                                Some(stdin) => {
+                                    stdin.write_all(content.as_bytes()).is_ok()
+                                        && stdin.flush().is_ok()
+                                }
+                                None => false,
+                            };
+
+                            let exited_successfully =
+                                child.wait().map(|status| status.success()).unwrap_or(false);
+                            wrote_content && exited_successfully
+                        }
+                        Err(_) => false,
+                    };
+
+                    if pager_succeeded {
+                        let _ = enable_raw_mode();
+                        self.restore_tui();
+                        return false;
+                    }
+
+                    // Fall through to the direct print-and-wait behavior if less
+                    // cannot be started or does not exit successfully.
+                }
+
                 // Exit raw mode so that the terminal interprets newlines as usual.
                 let _ = disable_raw_mode();
                 // Go to the main screen so that the text will persist after exiting.
@@ -1112,7 +1251,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, Command};
+    use super::{App, Command, ContentTarget, HistoryDirection};
+    use clap::Parser;
 
     #[test]
     fn parse_mouse_capture_commands() {
@@ -1132,5 +1272,50 @@ mod tests {
             App::parse_command("set nomouse!"),
             Command::Unknown
         ));
+    }
+
+    #[test]
+    fn parse_navigation_command_tails_without_splitting_paths() {
+        assert!(matches!(
+            App::parse_command(r#"goto input["key with spaces!"]"#),
+            Command::Goto(path) if path == r#"input["key with spaces!"]"#
+        ));
+        assert!(matches!(
+            App::parse_command("fold 12"),
+            Command::Fold(depth) if depth == "12"
+        ));
+        assert!(matches!(App::parse_command("goto"), Command::Goto(path) if path.is_empty()));
+        assert!(matches!(App::parse_command("fold -1"), Command::Fold(depth) if depth == "-1"));
+    }
+
+    #[test]
+    fn history_keys_map_to_the_expected_direction() {
+        assert_eq!(
+            App::history_direction(crate::input::Key::Char('[')),
+            Some(HistoryDirection::Back)
+        );
+        assert_eq!(
+            App::history_direction(crate::input::Key::Char(']')),
+            Some(HistoryDirection::Forward)
+        );
+        assert_eq!(App::history_direction(crate::input::Key::Char('j')), None);
+    }
+
+    #[test]
+    fn string_content_is_unescaped_before_printing_or_paging() {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        let app = App::new(
+            &opt,
+            r#""line\n\tvalue""#.to_string(),
+            crate::options::DataFormat::Json,
+            "STDIN".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            app.get_content_target_data(ContentTarget::String).unwrap(),
+            "line\n\tvalue"
+        );
     }
 }

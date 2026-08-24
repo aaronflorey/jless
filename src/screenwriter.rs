@@ -80,6 +80,7 @@ const KEYBINDING_HELP: &[KeybindingHelpRow] = &[
             ("0/$", "first/last sibling"),
             ("g/G", "top/bottom"),
             ("H", "parent"),
+            ("[/]", "back/forward jump"),
         ],
     },
     KeybindingHelpRow {
@@ -154,6 +155,7 @@ const KEYBINDING_HELP: &[KeybindingHelpRow] = &[
             (":help", "full help"),
             (":q", "quit"),
             (":w / :w!", "save / overwrite"),
+            (":goto / :fold", "path / depth"),
         ],
     },
     KeybindingHelpRow {

@@ -40,7 +40,7 @@ use options::{DataFormat, Opt};
 fn main() {
     let opt = Opt::parse();
 
-    let (input_string, input_filename) = match get_input_and_filename(&opt) {
+    let (input_string, input_filename, input_is_stdin) = match get_input_and_filename(&opt) {
         Ok(input_and_filename) => input_and_filename,
         Err(err) => {
             eprintln!("Unable to get input: {err}");
@@ -48,15 +48,23 @@ fn main() {
         }
     };
 
-    let data_format = determine_data_format(opt.data_format(), &input_filename);
+    let data_format = match determine_data_format(
+        opt.data_format(),
+        &input_filename,
+        &input_string,
+        input_is_stdin,
+    ) {
+        Ok(data_format) => data_format,
+        Err(err) => {
+            eprintln!("Unable to parse input: {err:?}");
+            std::process::exit(1);
+        }
+    };
 
-    // The TUI on macOS depends on fd 0 remaining the inherited tty so
-    // that mio/kqueue can register it. A fresh `/dev/tty` open strips the
-    // `O_EVTONLY` flag the kernel attaches to inherited stdio fds, which
-    // makes `kevent` reject the fd with EINVAL and freezes the UI. If
-    // stdin is not a terminal, we therefore fall back to non-interactive
-    // pretty-print rather than entering a TUI we cannot drive.
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    if !should_start_tui(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
         print_pretty_printed_input(input_string, data_format);
         std::process::exit(0);
     }
@@ -80,6 +88,10 @@ fn main() {
     app.restore_terminal();
 }
 
+fn should_start_tui(_stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    stdout_is_terminal
+}
+
 fn print_pretty_printed_input(input: String, data_format: DataFormat) {
     // Don't try to pretty print YAML input; just pass it through.
     if data_format == DataFormat::Yaml {
@@ -98,40 +110,144 @@ fn print_pretty_printed_input(input: String, data_format: DataFormat) {
     print!("{}", flatjson.pretty_printed());
 }
 
-fn get_input_and_filename(opt: &Opt) -> io::Result<(String, String)> {
+fn get_input_and_filename(opt: &Opt) -> io::Result<(String, String, bool)> {
     let mut input_string = String::new();
 
-    let filename = match &opt.input {
+    let (filename, input_is_stdin) = match &opt.input {
         None => {
             if std::io::stdin().is_terminal() {
                 println!("Missing filename (\"jless --help\" for help)");
                 std::process::exit(1);
             }
             io::stdin().read_to_string(&mut input_string)?;
-            "STDIN".to_string()
+            ("STDIN".to_string(), true)
         }
         Some(path) => {
             if path.as_os_str() == "-" {
                 io::stdin().read_to_string(&mut input_string)?;
-                "STDIN".to_string()
+                ("STDIN".to_string(), true)
             } else {
                 File::open(path)?.read_to_string(&mut input_string)?;
-                path.file_name().unwrap().to_string_lossy().into_owned()
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    false,
+                )
             }
         }
     };
 
-    Ok((input_string, filename))
+    Ok((input_string, filename, input_is_stdin))
 }
 
-fn determine_data_format(format: Option<DataFormat>, filename: &str) -> DataFormat {
-    format.unwrap_or_else(|| {
+fn determine_data_format(
+    format: Option<DataFormat>,
+    filename: &str,
+    input: &str,
+    input_is_stdin: bool,
+) -> Result<DataFormat, String> {
+    if let Some(format) = format {
+        return Ok(format);
+    }
+
+    if input_is_stdin {
+        // JSON is valid YAML, so try it first.
+        let json_error = match flatjson::parse_top_level_json(input.to_owned()) {
+            Ok(_) => return Ok(DataFormat::Json),
+            Err(err) => err,
+        };
+
+        if flatjson::parse_top_level_yaml(input.to_owned()).is_ok() {
+            return Ok(DataFormat::Yaml);
+        }
+
+        return Err(json_error);
+    }
+
+    Ok(
         match std::path::Path::new(filename)
             .extension()
             .and_then(std::ffi::OsStr::to_str)
         {
             Some("yml") | Some("yaml") => DataFormat::Yaml,
             _ => DataFormat::Json,
-        }
-    })
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{determine_data_format, should_start_tui};
+    use crate::flatjson;
+    use crate::options::DataFormat;
+
+    #[test]
+    fn startup_mode_depends_only_on_stdout_tty() {
+        assert!(!should_start_tui(false, false));
+        assert!(should_start_tui(false, true));
+        assert!(!should_start_tui(true, false));
+        assert!(should_start_tui(true, true));
+    }
+
+    #[test]
+    fn unflagged_stdin_json_is_detected_as_json() {
+        assert_eq!(
+            determine_data_format(None, "STDIN", r#"{"key":"value"}"#, true),
+            Ok(DataFormat::Json)
+        );
+    }
+
+    #[test]
+    fn unflagged_stdin_yaml_is_detected_as_yaml() {
+        assert_eq!(
+            determine_data_format(None, "STDIN", "key: value", true),
+            Ok(DataFormat::Yaml)
+        );
+    }
+
+    #[test]
+    fn explicit_json_and_yaml_override_stdin_detection() {
+        assert_eq!(
+            determine_data_format(Some(DataFormat::Json), "STDIN", "key: value", true),
+            Ok(DataFormat::Json)
+        );
+        assert_eq!(
+            determine_data_format(Some(DataFormat::Yaml), "STDIN", "[", true),
+            Ok(DataFormat::Yaml)
+        );
+    }
+
+    #[test]
+    fn named_yaml_file_uses_yaml_format() {
+        assert_eq!(
+            determine_data_format(None, "input.yaml", r#"{"key":"value"}"#, false),
+            Ok(DataFormat::Yaml)
+        );
+    }
+
+    #[test]
+    fn named_unknown_extension_defaults_to_json() {
+        assert_eq!(
+            determine_data_format(None, "input.txt", "key: value", false),
+            Ok(DataFormat::Json)
+        );
+    }
+
+    #[test]
+    fn named_file_called_stdin_is_not_sniffed() {
+        assert_eq!(
+            determine_data_format(None, "STDIN", "key: value", false),
+            Ok(DataFormat::Json)
+        );
+    }
+
+    #[test]
+    fn invalid_stdin_preserves_json_parse_error() {
+        let input = "[";
+        let json_error = flatjson::parse_top_level_json(input.to_owned()).unwrap_err();
+
+        assert_eq!(
+            determine_data_format(None, "STDIN", input, true),
+            Err(json_error)
+        );
+    }
 }

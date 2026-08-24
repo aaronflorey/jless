@@ -17,6 +17,7 @@ and can be installed as a single standalone binary.
   around and viewing data.
 - Full regex-based search for finding exactly the data you're looking
   for.
+- Exact path jumps, depth-based folding, and back/forward jump history.
 
 `jless` currently supports macOS and Linux. Windows support is planned.
 
@@ -49,6 +50,16 @@ If you want built-in clipboard support on Linux, enable the optional
 sudo apt-get install libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 cargo install jless --features clipboard
 ```
+
+## Usage
+
+`jless` accepts a filename, `-`, or input from stdin. When stdout is a
+terminal, piped input is read through EOF and then opened in the interactive
+viewer. When stdout is redirected, JSON is pretty-printed and YAML is passed
+through unchanged.
+
+Use `:goto <path>` for an exact tree path, `:fold <depth>` to set a uniform
+folding depth, and `[` or `]` to move through explicit jump history.
 
 ## Website
 

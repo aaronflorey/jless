@@ -199,6 +199,30 @@ impl FlatJson {
         Ok(buf)
     }
 
+    pub fn find_index_by_path(&self, path: &str) -> Option<Index> {
+        if path == "input" {
+            return match self.0.first() {
+                Some(row) if !row.is_closing_of_container() => Some(0),
+                _ => None,
+            };
+        }
+
+        let suffix = path.strip_prefix("input").unwrap_or(path);
+
+        for (index, row) in self.0.iter().enumerate() {
+            if row.is_closing_of_container() {
+                continue;
+            }
+
+            match self.build_path_to_node(PathType::DotWithTopLevelIndex, index) {
+                Ok(canonical_path) if canonical_path == suffix => return Some(index),
+                _ => {}
+            }
+        }
+
+        None
+    }
+
     fn build_path_to_node_impl(
         &self,
         path_type: PathType,
@@ -1362,6 +1386,46 @@ mod tests {
         assert_eq!("[[1, 1]]", fj.build_path_to_node(Dot, 1).unwrap());
         assert_eq!("[[1, 1]]", fj.build_path_to_node(Bracket, 1).unwrap());
         assert!(fj.build_path_to_node(Query, 1).is_err());
+    }
+
+    #[test]
+    fn test_find_index_by_path_uses_canonical_paths() {
+        let fj = parse_top_level_json(
+            r#"{
+                "users": [{"email address": "a@example.com"}],
+                "punctuation!": 2
+            }
+            {"users": [3]}"#
+                .to_owned(),
+        )
+        .unwrap();
+
+        assert_eq!(fj.find_index_by_path("input"), Some(0));
+        assert_eq!(fj.find_index_by_path("input[0].users"), Some(1));
+        assert_eq!(
+            fj.find_index_by_path("input[0].users[0][\"email address\"]"),
+            Some(3)
+        );
+        assert_eq!(
+            fj.find_index_by_path("[0].users[0][\"email address\"]"),
+            Some(3)
+        );
+        assert_eq!(fj.find_index_by_path("input[1].users[0]"), Some(10));
+        assert_eq!(fj.find_index_by_path("input[0][\"punctuation!\"]"), Some(6));
+        assert_eq!(fj.find_index_by_path("input.punctuation!"), None);
+
+        let single_root = parse_top_level_json("{\"value\": 1}".to_owned()).unwrap();
+        assert_eq!(single_root.find_index_by_path("input"), Some(0));
+        assert_eq!(single_root.find_index_by_path(""), Some(0));
+
+        let root_array = parse_top_level_json("[{\"value\": 1}]".to_owned()).unwrap();
+        assert_eq!(root_array.find_index_by_path("input"), Some(0));
+        assert_eq!(root_array.find_index_by_path("input[0]"), Some(1));
+        assert_eq!(root_array.find_index_by_path("[0].value"), Some(2));
+
+        let yaml = parse_top_level_yaml("{1: one}".to_owned()).unwrap();
+        assert_eq!(yaml.find_index_by_path("input[1]"), Some(1));
+        assert_eq!(yaml.find_index_by_path("[1]"), Some(1));
     }
 
     #[track_caller]

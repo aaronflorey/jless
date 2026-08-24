@@ -16,6 +16,9 @@ pub struct JsonViewer {
     pub top_row: Index,
     pub focused_row: Index,
 
+    pub back_history: Vec<Index>,
+    pub forward_history: Vec<Index>,
+
     // Used for Focus{Prev,Next}Sibling actions.
     desired_depth: usize,
 
@@ -38,6 +41,8 @@ impl JsonViewer {
             flatjson,
             top_row: 0,
             focused_row: 0,
+            back_history: Vec::new(),
+            forward_history: Vec::new(),
             desired_depth: 0,
             jump_distance: None,
             dimensions: TTYDimensions::default(),
@@ -149,6 +154,8 @@ impl JsonViewer {
         let track_window = JsonViewer::should_refocus_window(&action);
         let prev_index_of_focused_row = self.should_keep_focused_row_at_same_screen_index(&action);
         let reset_desired_depth = JsonViewer::should_reset_desired_depth(&action);
+        let previous_focused_row = self.focused_row;
+        let records_history = matches!(action, Action::JumpTo { .. });
 
         match action {
             Action::NoOp => {}
@@ -197,6 +204,64 @@ impl JsonViewer {
             self.top_row =
                 self.count_n_lines_before(self.focused_row, screen_index as usize, self.mode);
         }
+
+        if records_history && previous_focused_row != self.focused_row {
+            self.back_history.push(previous_focused_row);
+            self.forward_history.clear();
+        }
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        let Some(destination) = self.back_history.pop() else {
+            return false;
+        };
+
+        let current = self.focused_row;
+        self.jump_to(destination, true);
+        self.desired_depth = self.flatjson[self.focused_row].depth;
+        self.ensure_focused_row_is_visible();
+        self.forward_history.push(current);
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        let Some(destination) = self.forward_history.pop() else {
+            return false;
+        };
+
+        let current = self.focused_row;
+        self.jump_to(destination, true);
+        self.desired_depth = self.flatjson[self.focused_row].depth;
+        self.ensure_focused_row_is_visible();
+        self.back_history.push(current);
+        true
+    }
+
+    pub fn clear_history(&mut self) {
+        self.back_history.clear();
+        self.forward_history.clear();
+    }
+
+    pub fn fold(&mut self, depth: usize) {
+        for index in 0..self.flatjson.0.len() {
+            if !self.flatjson[index].is_opening_of_container() {
+                continue;
+            }
+
+            if self.flatjson[index].depth < depth {
+                self.flatjson.expand(index);
+            } else {
+                self.flatjson.collapse(index);
+            }
+        }
+
+        if self.flatjson[self.focused_row].is_closing_of_container()
+            && self.flatjson[self.focused_row].is_collapsed()
+        {
+            self.focused_row = self.flatjson[self.focused_row].pair_index().unwrap();
+        }
+        self.focused_row = self.flatjson.first_visible_ancestor(self.focused_row);
+        self.ensure_focused_row_is_visible();
     }
 
     fn should_refocus_window(action: &Action) -> bool {
@@ -819,6 +884,7 @@ impl JsonViewer {
             .flatjson
             .decode_focused_string(focused_row, crate::jsonparser::parse)?;
         self.focused_row = new_focus;
+        self.clear_history();
         Ok(new_focus)
     }
 
@@ -1633,6 +1699,117 @@ mod tests {
                 (Action::JumpDown(None), 14, 19),
             ],
         );
+    }
+
+    #[test]
+    fn test_fold_depth_and_focus_recovery() {
+        let fj = parse_top_level_json(
+            r#"{
+                "a": {"b": [1, {}]},
+                "empty": []
+            }"#
+            .to_owned(),
+        )
+        .unwrap();
+        let mut viewer = JsonViewer::new(fj, Mode::Line);
+
+        viewer.focused_row = 3;
+        viewer.fold(0);
+        assert_eq!(viewer.focused_row, 0);
+        assert!(viewer.flatjson[0].is_collapsed());
+        assert!(viewer.flatjson[1].is_collapsed());
+        assert!(viewer.flatjson[2].is_collapsed());
+        assert!(!viewer.flatjson[7].is_collapsed());
+
+        viewer.fold(1);
+        assert!(viewer.flatjson[0].is_expanded());
+        assert!(viewer.flatjson[1].is_collapsed());
+        assert!(viewer.flatjson[2].is_collapsed());
+
+        viewer.fold(3);
+        assert!(viewer.flatjson[0].is_expanded());
+        assert!(viewer.flatjson[1].is_expanded());
+        assert!(viewer.flatjson[2].is_expanded());
+
+        viewer.focused_row = 6;
+        viewer.fold(1);
+        assert_eq!(viewer.focused_row, 1);
+        viewer.fold(100);
+        assert!(viewer.flatjson[1].is_expanded());
+    }
+
+    #[test]
+    fn test_jump_history_records_only_explicit_focus_changes() {
+        let fj = parse_top_level_json(OBJECT.to_owned()).unwrap();
+        let mut viewer = JsonViewer::new(fj, Mode::Line);
+
+        assert!(!viewer.go_back());
+        assert!(!viewer.go_forward());
+
+        viewer.perform_action(Action::MoveDown(1));
+        viewer.perform_action(Action::JumpDown(Some(1)));
+        viewer.perform_action(Action::PageDown(1));
+        viewer.perform_action(Action::Click(1));
+        assert!(viewer.back_history.is_empty());
+        viewer.perform_action(Action::FocusTop);
+
+        viewer.perform_action(Action::JumpTo {
+            line: 3,
+            make_visible: true,
+        });
+        viewer.perform_action(Action::JumpTo {
+            line: 6,
+            make_visible: true,
+        });
+        assert_eq!(viewer.back_history, vec![0, 3]);
+        assert!(viewer.forward_history.is_empty());
+
+        assert!(viewer.go_back());
+        assert_eq!(viewer.focused_row, 3);
+        assert_eq!(viewer.back_history, vec![0]);
+        assert_eq!(viewer.forward_history, vec![6]);
+
+        assert!(viewer.go_forward());
+        assert_eq!(viewer.focused_row, 6);
+        assert_eq!(viewer.back_history, vec![0, 3]);
+        assert!(viewer.forward_history.is_empty());
+
+        assert!(viewer.go_back());
+        viewer.perform_action(Action::JumpTo {
+            line: 2,
+            make_visible: true,
+        });
+        assert!(viewer.forward_history.is_empty());
+
+        viewer.flatjson.collapse(0);
+        assert!(viewer.go_back());
+        assert!(viewer.flatjson[0].is_expanded());
+        assert_eq!(viewer.focused_row, 3);
+
+        viewer.back_history.push(0);
+        viewer.forward_history.push(3);
+        viewer.clear_history();
+        assert!(viewer.back_history.is_empty());
+        assert!(viewer.forward_history.is_empty());
+    }
+
+    #[test]
+    fn test_decode_clears_history_only_after_success() {
+        let fj = parse_top_level_json(r#"{"encoded": "{\"value\": 1}"}"#.to_owned()).unwrap();
+        let mut viewer = JsonViewer::new(fj, Mode::Line);
+        viewer.back_history.push(0);
+        viewer.forward_history.push(1);
+
+        viewer.focused_row = 1;
+        assert!(viewer.decode_focused_string().is_ok());
+        assert!(viewer.back_history.is_empty());
+        assert!(viewer.forward_history.is_empty());
+
+        viewer.back_history.push(0);
+        viewer.forward_history.push(1);
+        assert!(viewer.decode_focused_string().is_err());
+        assert_eq!(viewer.back_history, vec![0]);
+        assert_eq!(viewer.forward_history, vec![1]);
     }
 
     #[test]
