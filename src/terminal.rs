@@ -90,7 +90,8 @@ impl AnsiTerminal {
     }
 
     pub fn flush_contents<W: std::io::Write>(&mut self, out: &mut W) -> std::io::Result<usize> {
-        let bytes = out.write(self.output.as_bytes())?;
+        let bytes = self.output.len();
+        out.write_all(self.output.as_bytes())?;
         out.flush()?;
         self.output.clear();
         Ok(bytes)
@@ -214,6 +215,35 @@ impl Terminal for AnsiTerminal {
 #[cfg(test)]
 pub mod test {
     use super::*;
+
+    #[test]
+    fn flush_contents_handles_partial_writes() {
+        struct PartialWriter {
+            output: Vec<u8>,
+        }
+
+        impl std::io::Write for PartialWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let count = bytes.len().min(2);
+                self.output.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let contents = "complete output";
+        let mut terminal = AnsiTerminal::new(contents.to_owned());
+        let mut writer = PartialWriter { output: Vec::new() };
+
+        let bytes = terminal.flush_contents(&mut writer).unwrap();
+
+        assert_eq!(writer.output.as_slice(), contents.as_bytes());
+        assert_eq!(bytes, contents.len());
+        assert!(terminal.output.is_empty());
+    }
 
     const COLOR_NAMES: [&str; 16] = [
         "Black",

@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::io;
 use std::io::Stdout;
+use std::io::Write as IoWrite;
 use std::iter::Peekable;
 use std::ops::Range;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use crossterm::cursor::{Hide, Show};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
@@ -23,6 +27,13 @@ use crate::terminal::{AnsiTerminal, Terminal};
 use crate::truncatedstrview::{TruncatedStrSlice, TruncatedStrView};
 use crate::types::TTYDimensions;
 use crate::viewer::{JsonViewer, Mode};
+
+fn write_osc52<W: IoWrite>(out: &mut W, content: &str) -> io::Result<()> {
+    let encoded = STANDARD.encode(content.as_bytes());
+    out.write_all(b"\x1b]52;c;")?;
+    out.write_all(encoded.as_bytes())?;
+    out.write_all(b"\x07")
+}
 
 pub struct ScreenWriter {
     pub stdout: Stdout,
@@ -228,6 +239,12 @@ impl ScreenWriter {
         }
 
         self.flush_terminal("status bar");
+    }
+
+    pub(crate) fn write_osc52(&mut self, content: &str) -> io::Result<()> {
+        self.terminal.flush_contents(&mut self.stdout)?;
+        write_osc52(&mut self.stdout, content)?;
+        self.stdout.flush()
     }
 
     fn flush_terminal(&mut self, context: &str) {
@@ -1041,9 +1058,17 @@ fn help_bottom_border(width: usize, label: &str) -> String {
 mod tests {
     use super::{
         clip_with_ellipsis, help_bottom_border, help_top_border, toggle_line_number_mode,
-        ScreenWriter, KEYBINDING_HELP,
+        write_osc52, ScreenWriter, KEYBINDING_HELP,
     };
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn write_osc52_base64_encodes_content() {
+        let mut output = Vec::new();
+        write_osc52(&mut output, "A\né").unwrap();
+
+        assert_eq!(output, b"\x1b]52;c;QQrDqQ==\x07");
+    }
 
     #[test]
     fn toggle_line_number_mode_cases() {

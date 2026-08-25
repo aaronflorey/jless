@@ -1,12 +1,10 @@
-#[cfg(feature = "clipboard")]
-use std::error::Error;
 use std::fs::File;
 use std::io;
 use std::io::Stdout;
 use std::io::Write;
 
 #[cfg(feature = "clipboard")]
-use clipboard::{ClipboardContext, ClipboardProvider};
+use arboard::{Clipboard, Error};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -43,7 +41,7 @@ pub struct App {
     message: Option<(String, MessageSeverity)>,
     mouse_capture_enabled: bool,
     #[cfg(feature = "clipboard")]
-    clipboard_context: Result<ClipboardContext, Box<dyn Error>>,
+    clipboard_context: Result<Clipboard, Error>,
 }
 
 // State to determine how to process the next event input.
@@ -146,7 +144,7 @@ impl App {
             message: None,
             mouse_capture_enabled: true,
             #[cfg(feature = "clipboard")]
-            clipboard_context: ClipboardProvider::new(),
+            clipboard_context: Clipboard::new(),
         })
     }
 
@@ -354,24 +352,9 @@ impl App {
                     None
                 }
                 KeyEvent(Key::Char('y')) => {
-                    #[cfg(feature = "clipboard")]
-                    match &self.clipboard_context {
-                        Ok(_) => {
-                            self.input_state = InputState::PendingYCommand;
-                            self.input_buffer.clear();
-                            self.buffer_input(b'y');
-                        }
-                        Err(err) => {
-                            let msg = format!("Unable to access clipboard: {err}");
-                            self.set_error_message(msg);
-                        }
-                    }
-
-                    #[cfg(not(feature = "clipboard"))]
-                    self.set_error_message(
-                        "Clipboard support not available (built without clipboard feature)"
-                            .to_string(),
-                    );
+                    self.input_state = InputState::PendingYCommand;
+                    self.input_buffer.clear();
+                    self.buffer_input(b'y');
 
                     None
                 }
@@ -1099,40 +1082,53 @@ impl App {
     fn copy_content(&mut self, content_target: ContentTarget) {
         match self.get_content_target_data(content_target) {
             Ok(content) => {
+                let focused_row = &self.viewer.flatjson[self.viewer.focused_row];
+
+                let content_type = match content_target {
+                    ContentTarget::PrettyPrintedValue if focused_row.is_container() => {
+                        "pretty-printed value"
+                    }
+                    ContentTarget::PrettyPrintedValue | ContentTarget::OneLineValue => "value",
+                    ContentTarget::String => "string contents",
+                    ContentTarget::Key => "key",
+                    ContentTarget::DotPath => "path",
+                    ContentTarget::BracketPath => "bracketed path",
+                    ContentTarget::QueryPath => "query path",
+                };
+
                 #[cfg(feature = "clipboard")]
                 {
-                    // Checked when the user first hits 'y'.
-                    let clipboard = self.clipboard_context.as_mut().unwrap();
-
-                    let focused_row = &self.viewer.flatjson[self.viewer.focused_row];
-
-                    let content_type = match content_target {
-                        ContentTarget::PrettyPrintedValue if focused_row.is_container() => {
-                            "pretty-printed value"
-                        }
-                        ContentTarget::PrettyPrintedValue | ContentTarget::OneLineValue => "value",
-                        ContentTarget::String => "string contents",
-                        ContentTarget::Key => "key",
-                        ContentTarget::DotPath => "path",
-                        ContentTarget::BracketPath => "bracketed path",
-                        ContentTarget::QueryPath => "query path",
+                    let native_result = match &mut self.clipboard_context {
+                        Ok(clipboard) => clipboard
+                            .set_text(content.as_str())
+                            .map_err(|err| err.to_string()),
+                        Err(err) => Err(err.to_string()),
                     };
 
-                    if let Err(err) = clipboard.set_contents(content) {
-                        self.set_error_message(format!(
-                            "Unable to copy {content_type} to clipboard: {err}"
-                        ));
-                    } else {
-                        self.set_info_message(format!("Copied {content_type} to clipboard"));
+                    match native_result {
+                        Ok(()) => {
+                            self.set_info_message(format!("Copied {content_type} to clipboard"));
+                        }
+                        Err(native_err) => match self.screen_writer.write_osc52(content.as_str()) {
+                            Ok(()) => self.set_info_message(format!(
+                                "Sent {content_type} to terminal clipboard via OSC 52"
+                            )),
+                            Err(osc_err) => self.set_error_message(format!(
+                                "Unable to copy {content_type} via OSC 52 terminal clipboard: {osc_err} (native clipboard failed: {native_err})"
+                            )),
+                        },
                     }
                 }
                 #[cfg(not(feature = "clipboard"))]
                 {
-                    let _ = content;
-                    self.set_error_message(
-                        "Clipboard support not available (built without clipboard feature)"
-                            .to_string(),
-                    );
+                    match self.screen_writer.write_osc52(content.as_str()) {
+                        Ok(()) => self.set_info_message(format!(
+                            "Sent {content_type} to terminal clipboard via OSC 52"
+                        )),
+                        Err(err) => self.set_error_message(format!(
+                            "Unable to copy {content_type} via OSC 52 terminal clipboard: {err}"
+                        )),
+                    }
                 }
             }
             Err(err) => self.set_warning_message(err),

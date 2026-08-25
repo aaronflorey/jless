@@ -2,6 +2,8 @@ main
 ====
 
 Improvements:
+- Add OSC 52 terminal clipboard fallback when native arboard clipboard support
+  is unavailable or fails.
 - Add exact `:goto` path jumps, depth-based `:fold`, and `[`/`]` jump history.
 - Send `ps` string output through `less`, with a direct-print fallback.
 - Open the interactive viewer for finite stdin pipes when stdout is a TTY.
@@ -14,6 +16,10 @@ Improvements:
 - [feature = "sexp"]: Add `:writesexp <file>` (also `:ws`) functions for
   writing current input as a sexp to a file. This is a temporary
   addition and will be removed once proper sexp support is added.
+- Replace the unmaintained `clipboard` crate with `arboard`, including native
+  Wayland data-control support, and restore clipboard support in the default
+  feature set. Use `--no-default-features` to build without it.
+- Raise the minimum supported Rust version to 1.88.
 
 v0.9.0 (2023-07-16)
 ==================

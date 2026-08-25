@@ -16,11 +16,11 @@
 ## Verification Order
 
 - Prefer the CI-equivalent sequence before finishing Rust changes: `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --all -- --check`.
-- CI runs tests on both `stable` and Rust `1.67.0`; avoid introducing features newer than the `rust-version = "1.67"` in `Cargo.toml`.
+- CI runs tests on both `stable` and Rust `1.88.0`; avoid introducing features newer than the `rust-version = "1.88"` in `Cargo.toml`.
 
 ## Platform Quirks
 
-- On Linux, clipboard-related builds/tests need X11 dev packages. CI installs `libxcb-shape0-dev` and `libxcb-xfixes0-dev`; the README also lists the broader Ubuntu packages commonly needed for source builds.
+- Native clipboard support is enabled by default and uses arboard's Rust x11rb and native Wayland data-control backends; copy commands fall back to OSC 52 terminal clipboard support when native clipboard access is unavailable; Linux builds do not need XCB development packages.
 - `main.rs` switches behavior based on whether `stdout` is a TTY: non-interactive stdout does **not** start the TUI and instead pretty-prints JSON (or passes YAML through). Do not assume piped/captured runs exercise the interactive path.
 
 ## Tests And Code Layout

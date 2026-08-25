@@ -41,14 +41,19 @@ page also contains links to binaries for various architectures.
 
 ## Dependencies
 
-`jless` now builds from source without X11 clipboard libraries by default.
+Clipboard support is enabled by default. On Linux, `jless` uses arboard's
+native Wayland data-control backend when available and its Rust x11rb backend
+for X11. No X11 development libraries are required to build from source.
 
-If you want built-in clipboard support on Linux, enable the optional
-`clipboard` feature and install the X11 development libraries first:
+Native arboard clipboard support is preferred when available; if it cannot
+initialize or set text, copy commands fall back to OSC 52 terminal clipboard
+support.
+
+To build without native arboard clipboard support, disable the default features.
+OSC 52 terminal clipboard support remains available:
 
 ```
-sudo apt-get install libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
-cargo install jless --features clipboard
+cargo install jless --no-default-features
 ```
 
 ## Usage

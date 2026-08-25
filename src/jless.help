@@ -101,6 +101,9 @@
       You can copy various parts of the JSON file to your clipboard using
       any one of a set of commands starting with 'y'.
 
+      Native clipboard support falls back to OSC 52 terminal clipboard support
+      when arboard is unavailable or fails.
+
       Alternatively, you can print out values using 'p'. This is useful for
       viewing long string values all at once, or if the clipboard functionality
       is not working; mouse-tracking will be temporarily disabled, allowing you
