@@ -19,6 +19,7 @@ use crossterm::terminal::{
 
 mod app;
 mod flatjson;
+mod follow;
 mod highlighting;
 mod input;
 mod jsonparser;
@@ -39,6 +40,14 @@ use options::{DataFormat, Opt};
 
 fn main() {
     let opt = Opt::parse();
+
+    if opt.follow {
+        if let Err(err) = run_follow(&opt) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let (input_string, input_filename, input_is_stdin) = match get_input_and_filename(&opt) {
         Ok(input_and_filename) => input_and_filename,
@@ -86,6 +95,46 @@ fn main() {
 
     app.run(Box::new(input::get_input()));
     app.restore_terminal();
+}
+
+fn run_follow(opt: &Opt) -> Result<(), String> {
+    validate_follow_options(
+        opt,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    )?;
+
+    follow::run(std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+fn validate_follow_options(
+    opt: &Opt,
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+) -> Result<(), String> {
+    if opt.yaml {
+        return Err("--follow only supports JSON input; remove --yaml".to_string());
+    }
+
+    if let Some(path) = &opt.input {
+        if path.as_os_str() != "-" {
+            return Err(
+                "--follow currently supports stdin only; omit the file or use '-'".to_string(),
+            );
+        }
+    }
+
+    if stdin_is_terminal {
+        return Err(
+            "--follow requires piped stdin (omit the input filename or use '-')".to_string(),
+        );
+    }
+
+    if stdout_is_terminal {
+        return Err("--follow requires redirected stdout".to_string());
+    }
+
+    Ok(())
 }
 
 fn should_start_tui(_stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
@@ -176,9 +225,10 @@ fn determine_data_format(
 
 #[cfg(test)]
 mod tests {
-    use super::{determine_data_format, should_start_tui};
+    use super::{determine_data_format, should_start_tui, validate_follow_options};
     use crate::flatjson;
-    use crate::options::DataFormat;
+    use crate::options::{DataFormat, Opt};
+    use clap::Parser;
 
     #[test]
     fn startup_mode_depends_only_on_stdout_tty() {
@@ -249,5 +299,36 @@ mod tests {
             determine_data_format(None, "STDIN", input, true),
             Err(json_error)
         );
+    }
+
+    #[test]
+    fn follow_accepts_piped_implicit_and_explicit_stdin() {
+        for args in [&["jless", "--follow"][..], &["jless", "--follow", "-"][..]] {
+            let opt = Opt::try_parse_from(args).unwrap();
+            assert!(validate_follow_options(&opt, false, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn follow_rejects_terminal_stdin_yaml_files_and_terminal_stdout() {
+        let opt = Opt::try_parse_from(["jless", "--follow"]).unwrap();
+        assert!(validate_follow_options(&opt, true, false)
+            .unwrap_err()
+            .contains("piped stdin"));
+
+        let opt = Opt::try_parse_from(["jless", "--follow", "--yaml"]).unwrap();
+        assert!(validate_follow_options(&opt, false, false)
+            .unwrap_err()
+            .contains("JSON"));
+
+        let opt = Opt::try_parse_from(["jless", "--follow", "input.json"]).unwrap();
+        assert!(validate_follow_options(&opt, false, false)
+            .unwrap_err()
+            .contains("stdin"));
+
+        let opt = Opt::try_parse_from(["jless", "--follow"]).unwrap();
+        assert!(validate_follow_options(&opt, false, true)
+            .unwrap_err()
+            .contains("redirected stdout"));
     }
 }

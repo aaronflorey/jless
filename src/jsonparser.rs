@@ -3,6 +3,27 @@ use logos::{Lexer, Logos};
 use crate::flatjson::{ContainerType, Index, OptionIndex, Row, Value};
 use crate::jsontokenizer::JsonToken;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    Incomplete,
+    Invalid(String),
+}
+
+impl ParseError {
+    fn invalid(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Incomplete => write!(f, "Unexpected EOF"),
+            Self::Invalid(message) => write!(f, "{message}"),
+        }
+    }
+}
+
 struct JsonParser<'a> {
     tokenizer: Lexer<'a, JsonToken>,
     parents: Vec<Index>,
@@ -10,10 +31,15 @@ struct JsonParser<'a> {
     pretty_printed: String,
     max_depth: usize,
 
-    peeked_token: Option<Option<JsonToken>>,
+    peeked_token: Option<Result<Option<JsonToken>, ParseError>>,
+    source: &'a str,
 }
 
 pub fn parse(json: &str) -> Result<(Vec<Row>, String, usize), String> {
+    parse_with_outcome(json).map_err(|err| err.to_string())
+}
+
+pub fn parse_with_outcome(json: &str) -> Result<(Vec<Row>, String, usize), ParseError> {
     let mut parser = JsonParser {
         tokenizer: JsonToken::lexer(json),
         parents: vec![],
@@ -21,6 +47,7 @@ pub fn parse(json: &str) -> Result<(Vec<Row>, String, usize), String> {
         pretty_printed: String::new(),
         max_depth: 0,
         peeked_token: None,
+        source: json,
     };
 
     parser.parse_top_level_json()?;
@@ -29,61 +56,81 @@ pub fn parse(json: &str) -> Result<(Vec<Row>, String, usize), String> {
 }
 
 impl<'a> JsonParser<'a> {
-    fn next_token(&mut self) -> Option<JsonToken> {
-        if self.peeked_token.is_some() {
-            self.peeked_token.take().unwrap()
+    fn next_token(&mut self) -> Result<Option<JsonToken>, ParseError> {
+        if let Some(token) = self.peeked_token.take() {
+            token
         } else {
-            match self.tokenizer.next() {
-                Some(Ok(token)) => Some(token),
-                _ => None,
+            self.read_token()
+        }
+    }
+
+    fn read_token(&mut self) -> Result<Option<JsonToken>, ParseError> {
+        match self.tokenizer.next() {
+            Some(Ok(token)) => Ok(Some(token)),
+            Some(Err(())) => {
+                let span = self.tokenizer.span();
+                if is_incomplete_lexeme(self.source, span.start) {
+                    Err(ParseError::Incomplete)
+                } else {
+                    Err(ParseError::invalid("Unexpected EOF".to_string()))
+                }
             }
+            None => Ok(None),
         }
     }
 
-    fn advance(&mut self) {
-        self.next_token();
+    fn advance(&mut self) -> Result<(), ParseError> {
+        self.next_token().map(|_| ())
     }
 
-    fn advance_and_consume_whitespace(&mut self) {
-        self.advance();
-        self.consume_whitespace();
+    fn advance_and_consume_whitespace(&mut self) -> Result<(), ParseError> {
+        self.advance()?;
+        self.consume_whitespace()
     }
 
-    fn peek_token_or_eof(&mut self) -> Option<JsonToken> {
+    fn peek_token_or_eof(&mut self) -> Result<Option<JsonToken>, ParseError> {
         if self.peeked_token.is_none() {
-            self.peeked_token = Some(match self.tokenizer.next() {
-                Some(Ok(token)) => Some(token),
-                _ => None,
-            });
+            self.peeked_token = Some(self.read_token());
         }
 
-        self.peeked_token.unwrap()
+        self.peeked_token.as_ref().unwrap().clone()
     }
 
-    fn peek_token(&mut self) -> Result<JsonToken, String> {
+    fn peek_token(&mut self) -> Result<JsonToken, ParseError> {
         self.peek_token_or_eof()
-            .ok_or_else(|| "Unexpected EOF".to_string())
+            .and_then(|token| token.ok_or(ParseError::Incomplete))
     }
 
-    fn unexpected_token(&mut self) -> Result<usize, String> {
-        Err(format!("Unexpected token: {:?}", self.peek_token()))
-    }
-
-    fn consume_whitespace(&mut self) {
-        while let Some(JsonToken::Whitespace | JsonToken::Newline) = self.peek_token_or_eof() {
-            self.advance();
+    fn unexpected_token(&mut self) -> Result<usize, ParseError> {
+        match self.peek_token() {
+            Ok(token) => Err(ParseError::invalid(format!(
+                "Unexpected token: {:?}",
+                Ok::<JsonToken, ParseError>(token)
+            ))),
+            Err(err) => Err(err),
         }
     }
 
-    fn parse_top_level_json(&mut self) -> Result<(), String> {
-        self.consume_whitespace();
+    fn consume_whitespace(&mut self) -> Result<(), ParseError> {
+        while matches!(
+            self.peek_token_or_eof()?,
+            Some(JsonToken::Whitespace | JsonToken::Newline)
+        ) {
+            self.advance()?;
+        }
+
+        Ok(())
+    }
+
+    fn parse_top_level_json(&mut self) -> Result<(), ParseError> {
+        self.consume_whitespace()?;
         let mut prev_top_level = self.parse_elem()?;
         let mut num_child = 0;
 
         loop {
-            self.consume_whitespace();
+            self.consume_whitespace()?;
 
-            if self.peek_token_or_eof().is_none() {
+            if self.peek_token_or_eof()?.is_none() {
                 break;
             }
 
@@ -101,8 +148,8 @@ impl<'a> JsonParser<'a> {
         Ok(())
     }
 
-    fn parse_elem(&mut self) -> Result<usize, String> {
-        self.consume_whitespace();
+    fn parse_elem(&mut self) -> Result<usize, ParseError> {
+        self.consume_whitespace()?;
 
         self.max_depth = self.max_depth.max(self.parents.len());
 
@@ -122,11 +169,14 @@ impl<'a> JsonParser<'a> {
             JsonToken::CloseCurly
             | JsonToken::CloseSquare
             | JsonToken::Colon
-            | JsonToken::Comma => Err(format!("Unexpected character: {:?}", self.tokenizer.span())),
+            | JsonToken::Comma => Err(ParseError::invalid(format!(
+                "Unexpected character: {:?}",
+                self.tokenizer.span()
+            ))),
         }
     }
 
-    fn parse_array(&mut self) -> Result<usize, String> {
+    fn parse_array(&mut self) -> Result<usize, ParseError> {
         let open_value = Value::OpenContainer {
             container_type: ContainerType::Array,
             collapsed: false,
@@ -139,7 +189,7 @@ impl<'a> JsonParser<'a> {
 
         self.parents.push(array_open_index);
         self.pretty_printed.push('[');
-        self.advance_and_consume_whitespace();
+        self.advance_and_consume_whitespace()?;
 
         let mut prev_sibling = OptionIndex::Nil;
         let mut num_children = 0;
@@ -148,7 +198,7 @@ impl<'a> JsonParser<'a> {
             if num_children != 0 {
                 match self.peek_token()? {
                     // Great, we needed a comma; eat it up.
-                    JsonToken::Comma => self.advance_and_consume_whitespace(),
+                    JsonToken::Comma => self.advance_and_consume_whitespace()?,
                     // We're going to peek again below and check for ']', so we don't
                     // need to do anything.
                     JsonToken::CloseSquare => {}
@@ -157,7 +207,7 @@ impl<'a> JsonParser<'a> {
             }
 
             if self.peek_token()? == JsonToken::CloseSquare {
-                self.advance();
+                self.advance()?;
                 break;
             }
 
@@ -168,7 +218,7 @@ impl<'a> JsonParser<'a> {
             }
 
             let child = self.parse_elem()?;
-            self.consume_whitespace();
+            self.consume_whitespace()?;
 
             if num_children == 0 {
                 match self.rows[array_open_index].value {
@@ -226,7 +276,7 @@ impl<'a> JsonParser<'a> {
         Ok(array_open_index)
     }
 
-    fn parse_object(&mut self) -> Result<usize, String> {
+    fn parse_object(&mut self) -> Result<usize, ParseError> {
         let open_value = Value::OpenContainer {
             container_type: ContainerType::Object,
             collapsed: false,
@@ -239,7 +289,7 @@ impl<'a> JsonParser<'a> {
 
         self.parents.push(object_open_index);
         self.pretty_printed.push('{');
-        self.advance_and_consume_whitespace();
+        self.advance_and_consume_whitespace()?;
 
         let mut prev_sibling = OptionIndex::Nil;
         let mut num_children = 0;
@@ -248,7 +298,7 @@ impl<'a> JsonParser<'a> {
             if num_children != 0 {
                 match self.peek_token()? {
                     // Great, we needed a comma; eat it up.
-                    JsonToken::Comma => self.advance_and_consume_whitespace(),
+                    JsonToken::Comma => self.advance_and_consume_whitespace()?,
                     // We're going to peek again below and check for '}', so we don't
                     // need to do anything.
                     JsonToken::CloseCurly => {}
@@ -257,7 +307,7 @@ impl<'a> JsonParser<'a> {
             }
 
             if self.peek_token()? == JsonToken::CloseCurly {
-                self.advance();
+                self.advance()?;
                 break;
             }
 
@@ -280,19 +330,19 @@ impl<'a> JsonParser<'a> {
                 let key_range = key_range_start..key_range_start + key_span_len;
 
                 self.pretty_printed.push_str(self.tokenizer.slice());
-                self.advance_and_consume_whitespace();
+                self.advance_and_consume_whitespace()?;
                 key_range
             };
 
             if self.peek_token()? != JsonToken::Colon {
                 return self.unexpected_token();
             }
-            self.advance_and_consume_whitespace();
+            self.advance_and_consume_whitespace()?;
             self.pretty_printed.push_str(": ");
 
             let child = self.parse_elem()?;
             self.rows[child].key_range = Some(key_range);
-            self.consume_whitespace();
+            self.consume_whitespace()?;
 
             if num_children == 0 {
                 match self.rows[object_open_index].value {
@@ -353,16 +403,16 @@ impl<'a> JsonParser<'a> {
         Ok(object_open_index)
     }
 
-    fn parse_null(&mut self) -> Result<usize, String> {
-        self.advance();
+    fn parse_null(&mut self) -> Result<usize, ParseError> {
+        self.advance()?;
         let row_index = self.create_row(Value::Null);
         self.rows[row_index].range.end = self.rows[row_index].range.start + 4;
         self.pretty_printed.push_str("null");
         Ok(row_index)
     }
 
-    fn parse_bool(&mut self, b: bool) -> Result<usize, String> {
-        self.advance();
+    fn parse_bool(&mut self, b: bool) -> Result<usize, ParseError> {
+        self.advance()?;
 
         let row_index = self.create_row(Value::Boolean);
         let (bool_str, len) = if b { ("true", 4) } else { ("false", 5) };
@@ -373,18 +423,18 @@ impl<'a> JsonParser<'a> {
         Ok(row_index)
     }
 
-    fn parse_number(&mut self) -> Result<usize, String> {
+    fn parse_number(&mut self) -> Result<usize, ParseError> {
         let row_index = self.create_row(Value::Number);
         self.pretty_printed.push_str(self.tokenizer.slice());
 
         self.rows[row_index].range.end =
             self.rows[row_index].range.start + self.tokenizer.slice().len();
 
-        self.advance();
+        self.advance()?;
         Ok(row_index)
     }
 
-    fn parse_string(&mut self) -> Result<usize, String> {
+    fn parse_string(&mut self) -> Result<usize, ParseError> {
         let row_index = self.create_row(Value::String);
 
         // The token includes the quotation marks.
@@ -392,7 +442,7 @@ impl<'a> JsonParser<'a> {
         self.rows[row_index].range.end =
             self.rows[row_index].range.start + self.tokenizer.slice().len();
 
-        self.advance();
+        self.advance()?;
         Ok(row_index)
     }
 
@@ -433,6 +483,75 @@ impl<'a> JsonParser<'a> {
         index
     }
 }
+
+fn is_incomplete_lexeme(source: &str, start: usize) -> bool {
+    let Some(remainder) = source.get(start..) else {
+        return false;
+    };
+
+    if remainder.starts_with('"') {
+        return is_incomplete_string(remainder);
+    }
+
+    if ["true", "false", "null"]
+        .iter()
+        .any(|literal| literal.starts_with(remainder))
+    {
+        return true;
+    }
+
+    let previous = source
+        .get(..start)
+        .and_then(|prefix| prefix.as_bytes().last());
+    match remainder.as_bytes() {
+        [b'-'] => true,
+        [b'.'] if previous.is_some_and(u8::is_ascii_digit) => true,
+        [b'e' | b'E'] | [b'e' | b'E', b'+' | b'-'] if previous.is_some_and(u8::is_ascii_digit) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_incomplete_string(string: &str) -> bool {
+    let bytes = string.as_bytes();
+    let mut index = 1;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return false,
+            b'\n' | b'\r' | 0..=31 => return false,
+            b'\\' => {
+                index += 1;
+                let Some(&escape) = bytes.get(index) else {
+                    return true;
+                };
+
+                if escape == b'u' {
+                    for _ in 0..4 {
+                        index += 1;
+                        let Some(&digit) = bytes.get(index) else {
+                            return true;
+                        };
+                        if !digit.is_ascii_hexdigit() {
+                            return false;
+                        }
+                    }
+                } else if !matches!(
+                    escape,
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +617,22 @@ mod tests {
 
         assert_eq!(pretty_printed, r#"{ "a": 1, "b": [true] }"#);
         assert_eq!(max_depth, 2);
+    }
+
+    #[test]
+    fn typed_outcome_distinguishes_incomplete_and_invalid_input() {
+        for input in ["{", "[", "\"unterminated", "-", "tru", "fals", "nul"] {
+            assert!(
+                matches!(parse_with_outcome(input), Err(ParseError::Incomplete)),
+                "{input:?}"
+            );
+        }
+
+        for input in ["{]", "[}", "truX", "\"bad\\q\""] {
+            assert!(
+                matches!(parse_with_outcome(input), Err(ParseError::Invalid(_))),
+                "{input:?}"
+            );
+        }
     }
 }

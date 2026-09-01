@@ -79,6 +79,10 @@ pub struct Opt {
     /// Parse input as YAML, regardless of file extension.
     #[arg(long = "yaml", group = "data-format", display_order = 1000)]
     pub yaml: bool,
+
+    /// Follow newline-delimited JSON values from stdin and write them as they arrive.
+    #[arg(long)]
+    pub follow: bool,
 }
 
 impl Opt {
