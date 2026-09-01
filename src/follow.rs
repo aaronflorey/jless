@@ -1,4 +1,7 @@
+use std::fs::File;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::flatjson::FlatJson;
 use crate::jsonparser::{self, ParseError};
@@ -110,6 +113,10 @@ impl JsonFollower {
             },
         }
     }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+    }
 }
 
 impl Default for JsonFollower {
@@ -147,6 +154,89 @@ fn is_trivia(input: &[u8]) -> bool {
     }
 
     true
+}
+
+struct FileFollower {
+    path: PathBuf,
+    consumed_offset: usize,
+    snapshot: Vec<u8>,
+    json: JsonFollower,
+}
+
+impl FileFollower {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            consumed_offset: 0,
+            snapshot: Vec::new(),
+            json: JsonFollower::new(),
+        }
+    }
+
+    fn poll(&mut self) -> Result<Vec<FollowEvent>, String> {
+        let path = self.path.clone();
+        self.poll_with_reader(|| read_file_contents(&path))
+    }
+
+    fn poll_with_reader<F>(&mut self, reader: F) -> Result<Vec<FollowEvent>, String>
+    where
+        F: FnMut() -> Result<Vec<u8>, String>,
+    {
+        let Some(contents) = read_stable_snapshot(reader)? else {
+            return Ok(Vec::new());
+        };
+
+        let file_restarted = contents.len() < self.consumed_offset
+            || self.snapshot.len() < self.consumed_offset
+            || contents[..self.consumed_offset] != self.snapshot[..self.consumed_offset];
+        if file_restarted {
+            self.consumed_offset = 0;
+            self.json.reset();
+        }
+
+        let new_contents = contents[self.consumed_offset..].to_vec();
+        self.consumed_offset = contents.len();
+        self.snapshot = contents;
+
+        if new_contents.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let update = self.json.push(&new_contents);
+        let mut events = update
+            .batches
+            .into_iter()
+            .map(FollowEvent::Batch)
+            .collect::<Vec<_>>();
+        if let Some(error) = update.error {
+            events.push(FollowEvent::Error(error.to_string()));
+        }
+        Ok(events)
+    }
+}
+
+fn read_file_contents(path: &Path) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path)
+        .map_err(|err| format!("Unable to open followed file {}: {err}", path.display()))?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|err| format!("Unable to read followed file: {err}"))?;
+    Ok(contents)
+}
+
+fn read_stable_snapshot<F>(mut reader: F) -> Result<Option<Vec<u8>>, String>
+where
+    F: FnMut() -> Result<Vec<u8>, String>,
+{
+    for _ in 0..2 {
+        let first = reader()?;
+        let second = reader()?;
+        if first == second {
+            return Ok(Some(second));
+        }
+    }
+
+    Ok(None)
 }
 
 fn read_events<R: Read, F>(mut input: R, mut emit: F) -> Result<(), String>
@@ -203,9 +293,59 @@ pub fn spawn<R: Read + Send + 'static>(input: R) -> std::sync::mpsc::Receiver<Fo
     receiver
 }
 
+fn read_file_events<F>(path: &Path, mut emit: F) -> Result<(), String>
+where
+    F: FnMut(FollowEvent) -> Result<(), String>,
+{
+    let mut source = FileFollower::new(path);
+
+    loop {
+        for event in source.poll()? {
+            let stop = matches!(&event, FollowEvent::Error(_));
+            emit(event)?;
+            if stop {
+                return Ok(());
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn spawn_file(path: impl Into<PathBuf>) -> std::sync::mpsc::Receiver<FollowEvent> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let path = path.into();
+
+    std::thread::spawn(move || {
+        if let Err(error) = read_file_events(&path, |event| {
+            sender
+                .send(event)
+                .map_err(|_| "follow event receiver was closed".to_string())
+        }) {
+            let _ = sender.send(FollowEvent::Error(error));
+        }
+    });
+
+    receiver
+}
+
 pub fn run<R: Read, W: Write>(input: R, mut output: W) -> Result<(), String> {
     let mut error = None;
     read_events(input, |event| {
+        match event {
+            FollowEvent::Batch(batch) => write_batch(&mut output, &batch)?,
+            FollowEvent::Error(message) => error = Some(message),
+            FollowEvent::Eof => {}
+        }
+        Ok(())
+    })?;
+
+    error.map_or(Ok(()), Err)
+}
+
+pub fn run_file<W: Write>(path: &Path, mut output: W) -> Result<(), String> {
+    let mut error = None;
+    read_file_events(path, |event| {
         match event {
             FollowEvent::Batch(batch) => write_batch(&mut output, &batch)?,
             FollowEvent::Error(message) => error = Some(message),
@@ -230,9 +370,63 @@ fn write_batch<W: Write>(output: &mut W, batch: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Cursor};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    static NEXT_TEST_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestFile {
+        path: PathBuf,
+    }
+
+    impl TestFile {
+        fn new(contents: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "jless-follow-test-{}-{}",
+                std::process::id(),
+                NEXT_TEST_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::write(&path, contents).unwrap();
+            Self { path }
+        }
+
+        fn append(&self, contents: &[u8]) {
+            let mut file = OpenOptions::new().append(true).open(&self.path).unwrap();
+            file.write_all(contents).unwrap();
+        }
+
+        fn replace(&self, contents: &[u8]) {
+            fs::write(&self.path, contents).unwrap();
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    #[derive(Default)]
+    struct FlushTrackingWriter {
+        output: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for FlushTrackingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
 
     fn collect(chunks: &[&[u8]]) -> (JsonFollower, Vec<String>) {
         let mut follower = JsonFollower::new();
@@ -352,5 +546,127 @@ mod tests {
                 FollowEvent::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn file_source_reads_initial_content_then_waits_for_appends() {
+        let file = TestFile::new(b"1\n");
+        let mut source = FileFollower::new(&file.path);
+
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch("1\n".to_string())]
+        );
+        assert!(source.poll().unwrap().is_empty());
+
+        file.append(b"2\n");
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch("2\n".to_string())]
+        );
+    }
+
+    #[test]
+    fn file_source_retains_partial_multiline_values_until_newline() {
+        let file = TestFile::new(b"{\n  \"items\": [\n    1,");
+        let mut source = FileFollower::new(&file.path);
+
+        assert!(source.poll().unwrap().is_empty());
+        file.append(b"\n    2\n  ]\n}\n");
+
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch(
+                "{\n  \"items\": [\n    1,\n    2\n  ]\n}\n".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn file_source_does_not_commit_an_unterminated_primitive_at_eof() {
+        let file = TestFile::new(b"42");
+        let mut source = FileFollower::new(&file.path);
+
+        assert!(source.poll().unwrap().is_empty());
+        file.append(b"\n");
+
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch("42\n".to_string())]
+        );
+    }
+
+    #[test]
+    fn file_source_restarts_after_truncation() {
+        let file = TestFile::new(b"1\n2\n");
+        let mut source = FileFollower::new(&file.path);
+
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![
+                FollowEvent::Batch("1\n".to_string()),
+                FollowEvent::Batch("2\n".to_string()),
+            ]
+        );
+
+        file.replace(b"3\n");
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch("3\n".to_string())]
+        );
+
+        file.append(b"4\n");
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch("4\n".to_string())]
+        );
+    }
+
+    #[test]
+    fn file_source_retries_a_mutating_snapshot_before_processing_it() {
+        let file = TestFile::new(b"1\nold");
+        let mut source = FileFollower::new(&file.path);
+        assert_eq!(
+            source.poll().unwrap(),
+            vec![FollowEvent::Batch("1\n".to_string())]
+        );
+
+        let mut snapshots = vec![
+            b"1\nold".to_vec(),
+            b"2\n3\n".to_vec(),
+            b"2\n3\n".to_vec(),
+            b"2\n3\n".to_vec(),
+        ];
+        let events = source.poll_with_reader(|| Ok(snapshots.remove(0))).unwrap();
+
+        assert_eq!(
+            events,
+            vec![
+                FollowEvent::Batch("2\n".to_string()),
+                FollowEvent::Batch("3\n".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn file_source_reports_malformed_input_after_prior_batches() {
+        let file = TestFile::new(b"1\n{\"bad\":]\n");
+        let mut source = FileFollower::new(&file.path);
+
+        let events = source.poll().unwrap();
+        assert_eq!(events[0], FollowEvent::Batch("1\n".to_string()));
+        assert!(matches!(events[1], FollowEvent::Error(_)));
+    }
+
+    #[test]
+    fn file_output_flushes_completed_values_before_a_later_error() {
+        let file = TestFile::new(b"1\n2\n{\"bad\":]\n");
+        let mut output = FlushTrackingWriter::default();
+
+        let error = run_file(&file.path, &mut output).unwrap_err();
+
+        assert_eq!(output.output, b"1\n2\n");
+        assert_eq!(output.flushes, 2);
+        assert!(error.contains("invalid JSON input"));
     }
 }

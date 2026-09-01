@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io;
 use std::io::IsTerminal;
 use std::io::Read;
+use std::path::Path;
 
 use clap::Parser;
 use crossterm::cursor::{Hide, Show};
@@ -99,15 +100,19 @@ fn main() {
 
 fn run_follow(opt: &Opt) -> Result<(), String> {
     validate_follow_options(opt, std::io::stdin().is_terminal())?;
+    let input_path = opt.input.as_deref().filter(|path| path.as_os_str() != "-");
 
     if std::io::stdout().is_terminal() {
-        run_follow_tui(opt)
+        run_follow_tui(opt, input_path)
     } else {
-        follow::run(std::io::stdin().lock(), std::io::stdout().lock())
+        match input_path {
+            Some(path) => follow::run_file(path, std::io::stdout().lock()),
+            None => follow::run(std::io::stdin().lock(), std::io::stdout().lock()),
+        }
     }
 }
 
-fn run_follow_tui(opt: &Opt) -> Result<(), String> {
+fn run_follow_tui(opt: &Opt, input_path: Option<&Path>) -> Result<(), String> {
     enable_raw_mode().map_err(|err| format!("Unable to enable raw mode: {err}"))?;
     let mut stdout = io::stdout();
     if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide) {
@@ -115,7 +120,18 @@ fn run_follow_tui(opt: &Opt) -> Result<(), String> {
         return Err(format!("Unable to initialize terminal: {err}"));
     }
 
-    let mut events = input::get_input_with_stream(follow::spawn(std::io::stdin()));
+    let input_filename = input_path
+        .map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "STDIN".to_string());
+    let receiver = match input_path {
+        Some(path) => follow::spawn_file(path),
+        None => follow::spawn(std::io::stdin()),
+    };
+    let mut events = input::get_input_with_stream(receiver);
     let initial_data = match wait_for_initial_follow_batch(&mut events) {
         Ok(Some(data)) => data,
         Ok(None) => {
@@ -128,13 +144,7 @@ fn run_follow_tui(opt: &Opt) -> Result<(), String> {
         }
     };
 
-    let mut app = match App::new(
-        opt,
-        initial_data,
-        DataFormat::Json,
-        "STDIN".to_string(),
-        stdout,
-    ) {
+    let mut app = match App::new(opt, initial_data, DataFormat::Json, input_filename, stdout) {
         Ok(app) => app,
         Err(error) => {
             let mut stdout = io::stdout();
@@ -185,17 +195,15 @@ fn validate_follow_options(opt: &Opt, stdin_is_terminal: bool) -> Result<(), Str
         return Err("--follow only supports JSON input; remove --yaml".to_string());
     }
 
-    if let Some(path) = &opt.input {
-        if path.as_os_str() != "-" {
-            return Err(
-                "--follow currently supports stdin only; omit the file or use '-'".to_string(),
-            );
-        }
-    }
-
-    if stdin_is_terminal {
+    if stdin_is_terminal
+        && opt
+            .input
+            .as_ref()
+            .is_none_or(|path| path.as_os_str() == "-")
+    {
         return Err(
-            "--follow requires piped stdin (omit the input filename or use '-')".to_string(),
+            "--follow requires a file or piped stdin (omit the input filename or use '-')"
+                .to_string(),
         );
     }
 
@@ -380,11 +388,11 @@ mod tests {
     }
 
     #[test]
-    fn follow_rejects_terminal_stdin_yaml_and_files_but_accepts_terminal_stdout() {
+    fn follow_rejects_terminal_stdin_and_yaml_but_accepts_files() {
         let opt = Opt::try_parse_from(["jless", "--follow"]).unwrap();
         assert!(validate_follow_options(&opt, true)
             .unwrap_err()
-            .contains("piped stdin"));
+            .contains("file or piped stdin"));
 
         let opt = Opt::try_parse_from(["jless", "--follow", "--yaml"]).unwrap();
         assert!(validate_follow_options(&opt, false)
@@ -392,11 +400,13 @@ mod tests {
             .contains("JSON"));
 
         let opt = Opt::try_parse_from(["jless", "--follow", "input.json"]).unwrap();
-        assert!(validate_follow_options(&opt, false)
-            .unwrap_err()
-            .contains("stdin"));
+        assert!(validate_follow_options(&opt, false).is_ok());
+        assert!(validate_follow_options(&opt, true).is_ok());
 
-        let opt = Opt::try_parse_from(["jless", "--follow"]).unwrap();
+        let opt = Opt::try_parse_from(["jless", "--follow", "-"]).unwrap();
+        assert!(validate_follow_options(&opt, true)
+            .unwrap_err()
+            .contains("file or piped stdin"));
         assert!(validate_follow_options(&opt, false).is_ok());
     }
 
