@@ -247,6 +247,10 @@ impl ScreenWriter {
         self.stdout.flush()
     }
 
+    pub(crate) fn clear_document_state(&mut self) {
+        self.truncated_row_value_views.clear();
+    }
+
     fn flush_terminal(&mut self, context: &str) {
         if let Err(e) = self.terminal.flush_contents(&mut self.stdout) {
             eprintln!("Error while printing {context}: {e}");

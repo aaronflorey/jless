@@ -16,6 +16,13 @@ pub struct FollowUpdate {
     pub error: Option<FollowError>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum FollowEvent {
+    Batch(String),
+    Eof,
+    Error(String),
+}
+
 impl std::fmt::Display for FollowError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -142,7 +149,10 @@ fn is_trivia(input: &[u8]) -> bool {
     true
 }
 
-pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> Result<(), String> {
+fn read_events<R: Read, F>(mut input: R, mut emit: F) -> Result<(), String>
+where
+    F: FnMut(FollowEvent) -> Result<(), String>,
+{
     let mut follower = JsonFollower::new();
     let mut buffer = [0; 8192];
 
@@ -155,26 +165,65 @@ pub fn run<R: Read, W: Write>(mut input: R, mut output: W) -> Result<(), String>
         }
 
         let update = follower.push(&buffer[..bytes_read]);
-        write_batches(&mut output, update.batches)?;
+        for batch in update.batches {
+            emit(FollowEvent::Batch(batch))?;
+        }
         if let Some(error) = update.error {
-            return Err(error.to_string());
+            emit(FollowEvent::Error(error.to_string()))?;
+            return Ok(());
         }
     }
 
     let update = follower.finish();
-    write_batches(&mut output, update.batches)?;
-    update.error.map_or(Ok(()), |error| Err(error.to_string()))
+    for batch in update.batches {
+        emit(FollowEvent::Batch(batch))?;
+    }
+    if let Some(error) = update.error {
+        emit(FollowEvent::Error(error.to_string()))?;
+    } else {
+        emit(FollowEvent::Eof)?;
+    }
+
+    Ok(())
 }
 
-fn write_batches<W: Write>(output: &mut W, batches: Vec<String>) -> Result<(), String> {
-    for batch in batches {
-        output
-            .write_all(batch.as_bytes())
-            .map_err(|err| format!("Unable to write follow output: {err}"))?;
-        output
-            .flush()
-            .map_err(|err| format!("Unable to flush follow output: {err}"))?;
-    }
+pub fn spawn<R: Read + Send + 'static>(input: R) -> std::sync::mpsc::Receiver<FollowEvent> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        if let Err(error) = read_events(input, |event| {
+            sender
+                .send(event)
+                .map_err(|_| "follow event receiver was closed".to_string())
+        }) {
+            let _ = sender.send(FollowEvent::Error(error));
+        }
+    });
+
+    receiver
+}
+
+pub fn run<R: Read, W: Write>(input: R, mut output: W) -> Result<(), String> {
+    let mut error = None;
+    read_events(input, |event| {
+        match event {
+            FollowEvent::Batch(batch) => write_batch(&mut output, &batch)?,
+            FollowEvent::Error(message) => error = Some(message),
+            FollowEvent::Eof => {}
+        }
+        Ok(())
+    })?;
+
+    error.map_or(Ok(()), Err)
+}
+
+fn write_batch<W: Write>(output: &mut W, batch: &str) -> Result<(), String> {
+    output
+        .write_all(batch.as_bytes())
+        .map_err(|err| format!("Unable to write follow output: {err}"))?;
+    output
+        .flush()
+        .map_err(|err| format!("Unable to flush follow output: {err}"))?;
 
     Ok(())
 }
@@ -289,5 +338,19 @@ mod tests {
 
         assert_eq!(output, b"{}\n");
         assert!(error.contains("invalid JSON input"));
+    }
+
+    #[test]
+    fn spawned_reader_sends_owned_batches_and_lifecycle_events() {
+        let events: Vec<_> = spawn(Cursor::new(b"{}\n[]\n")).into_iter().collect();
+
+        assert_eq!(
+            events,
+            vec![
+                FollowEvent::Batch("{}\n".to_string()),
+                FollowEvent::Batch("[]\n".to_string()),
+                FollowEvent::Eof,
+            ]
+        );
     }
 }

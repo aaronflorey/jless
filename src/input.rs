@@ -1,9 +1,13 @@
 use std::io;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     MouseButton as CrosstermMouseButton, MouseEvent as CrosstermMouseEvent, MouseEventKind,
 };
+
+use crate::follow::FollowEvent;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -35,25 +39,56 @@ pub enum MouseEvent {
 }
 
 pub fn get_input() -> impl Iterator<Item = io::Result<TuiEvent>> {
-    std::iter::from_fn(|| loop {
-        match event::read() {
-            Ok(Event::Key(key_event)) => {
+    std::iter::from_fn(|| Some(read_terminal_event()))
+}
+
+pub fn get_input_with_stream(
+    receiver: Receiver<FollowEvent>,
+) -> impl Iterator<Item = io::Result<TuiEvent>> {
+    let mut stream_open = true;
+
+    std::iter::from_fn(move || loop {
+        match event::poll(Duration::ZERO) {
+            Ok(true) => return Some(read_terminal_event()),
+            Ok(false) => {}
+            Err(err) => return Some(Err(err)),
+        }
+
+        if stream_open {
+            match receiver.try_recv() {
+                Ok(event) => return Some(Ok(TuiEvent::Follow(event))),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => stream_open = false,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => return Some(read_terminal_event()),
+            Ok(false) => {}
+            Err(err) => return Some(Err(err)),
+        }
+    })
+}
+
+fn read_terminal_event() -> io::Result<TuiEvent> {
+    loop {
+        match event::read()? {
+            Event::Key(key_event) => {
                 if key_event.kind == KeyEventKind::Release {
                     continue;
                 }
 
-                return Some(Ok(TuiEvent::KeyEvent(map_key_event(key_event))));
+                return Ok(TuiEvent::KeyEvent(map_key_event(key_event)));
             }
-            Ok(Event::Mouse(mouse_event)) => {
+            Event::Mouse(mouse_event) => {
                 if let Some(mouse_event) = map_mouse_event(mouse_event) {
-                    return Some(Ok(TuiEvent::MouseEvent(mouse_event)));
+                    return Ok(TuiEvent::MouseEvent(mouse_event));
                 }
             }
-            Ok(Event::Resize(_, _)) => return Some(Ok(TuiEvent::WinChEvent)),
-            Ok(other) => return Some(Ok(TuiEvent::Unknown(format!("{other:?}")))),
-            Err(err) => return Some(Err(err)),
+            Event::Resize(_, _) => return Ok(TuiEvent::WinChEvent),
+            other => return Ok(TuiEvent::Unknown(format!("{other:?}"))),
         }
-    })
+    }
 }
 
 fn map_key_event(key_event: KeyEvent) -> Key {
@@ -104,5 +139,6 @@ pub enum TuiEvent {
     WinChEvent,
     KeyEvent(Key),
     MouseEvent(MouseEvent),
+    Follow(FollowEvent),
     Unknown(String),
 }

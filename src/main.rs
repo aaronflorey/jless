@@ -98,20 +98,89 @@ fn main() {
 }
 
 fn run_follow(opt: &Opt) -> Result<(), String> {
-    validate_follow_options(
-        opt,
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-    )?;
+    validate_follow_options(opt, std::io::stdin().is_terminal())?;
 
-    follow::run(std::io::stdin().lock(), std::io::stdout().lock())
+    if std::io::stdout().is_terminal() {
+        run_follow_tui(opt)
+    } else {
+        follow::run(std::io::stdin().lock(), std::io::stdout().lock())
+    }
 }
 
-fn validate_follow_options(
-    opt: &Opt,
-    stdin_is_terminal: bool,
-    stdout_is_terminal: bool,
-) -> Result<(), String> {
+fn run_follow_tui(opt: &Opt) -> Result<(), String> {
+    enable_raw_mode().map_err(|err| format!("Unable to enable raw mode: {err}"))?;
+    let mut stdout = io::stdout();
+    if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide) {
+        let _ = disable_raw_mode();
+        return Err(format!("Unable to initialize terminal: {err}"));
+    }
+
+    let mut events = input::get_input_with_stream(follow::spawn(std::io::stdin()));
+    let initial_data = match wait_for_initial_follow_batch(&mut events) {
+        Ok(Some(data)) => data,
+        Ok(None) => {
+            restore_terminal(&mut stdout);
+            return Ok(());
+        }
+        Err(error) => {
+            restore_terminal(&mut stdout);
+            return Err(error);
+        }
+    };
+
+    let mut app = match App::new(
+        opt,
+        initial_data,
+        DataFormat::Json,
+        "STDIN".to_string(),
+        stdout,
+    ) {
+        Ok(app) => app,
+        Err(error) => {
+            let mut stdout = io::stdout();
+            restore_terminal(&mut stdout);
+            return Err(error);
+        }
+    };
+
+    app.run(Box::new(events));
+    app.restore_terminal();
+    Ok(())
+}
+
+fn wait_for_initial_follow_batch<I>(events: &mut I) -> Result<Option<String>, String>
+where
+    I: Iterator<Item = io::Result<input::TuiEvent>>,
+{
+    loop {
+        match events.next() {
+            Some(Ok(input::TuiEvent::Follow(follow::FollowEvent::Batch(batch)))) => {
+                return Ok(Some(batch));
+            }
+            Some(Ok(input::TuiEvent::Follow(follow::FollowEvent::Error(error)))) => {
+                return Err(error);
+            }
+            Some(Ok(input::TuiEvent::Follow(follow::FollowEvent::Eof))) => {
+                return Err("No complete JSON value received before stdin EOF".to_string());
+            }
+            Some(Ok(input::TuiEvent::KeyEvent(input::Key::Ctrl('c'))))
+            | Some(Ok(input::TuiEvent::KeyEvent(input::Key::Char('q')))) => return Ok(None),
+            // There is no viewer to update yet. App::run queries the current
+            // terminal size when the first batch creates it, so do not buffer
+            // ordinary navigation or resize events from this phase.
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(format!("Error reading terminal: {error}")),
+            None => return Err("Follow input stopped before a JSON value arrived".to_string()),
+        }
+    }
+}
+
+fn restore_terminal(stdout: &mut io::Stdout) {
+    let _ = execute!(stdout, Show, DisableMouseCapture, LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+}
+
+fn validate_follow_options(opt: &Opt, stdin_is_terminal: bool) -> Result<(), String> {
     if opt.yaml {
         return Err("--follow only supports JSON input; remove --yaml".to_string());
     }
@@ -128,10 +197,6 @@ fn validate_follow_options(
         return Err(
             "--follow requires piped stdin (omit the input filename or use '-')".to_string(),
         );
-    }
-
-    if stdout_is_terminal {
-        return Err("--follow requires redirected stdout".to_string());
     }
 
     Ok(())
@@ -225,8 +290,13 @@ fn determine_data_format(
 
 #[cfg(test)]
 mod tests {
-    use super::{determine_data_format, should_start_tui, validate_follow_options};
+    use super::{
+        determine_data_format, should_start_tui, validate_follow_options,
+        wait_for_initial_follow_batch,
+    };
     use crate::flatjson;
+    use crate::follow::FollowEvent;
+    use crate::input::{Key, TuiEvent};
     use crate::options::{DataFormat, Opt};
     use clap::Parser;
 
@@ -305,30 +375,59 @@ mod tests {
     fn follow_accepts_piped_implicit_and_explicit_stdin() {
         for args in [&["jless", "--follow"][..], &["jless", "--follow", "-"][..]] {
             let opt = Opt::try_parse_from(args).unwrap();
-            assert!(validate_follow_options(&opt, false, false).is_ok());
+            assert!(validate_follow_options(&opt, false).is_ok());
         }
     }
 
     #[test]
-    fn follow_rejects_terminal_stdin_yaml_files_and_terminal_stdout() {
+    fn follow_rejects_terminal_stdin_yaml_and_files_but_accepts_terminal_stdout() {
         let opt = Opt::try_parse_from(["jless", "--follow"]).unwrap();
-        assert!(validate_follow_options(&opt, true, false)
+        assert!(validate_follow_options(&opt, true)
             .unwrap_err()
             .contains("piped stdin"));
 
         let opt = Opt::try_parse_from(["jless", "--follow", "--yaml"]).unwrap();
-        assert!(validate_follow_options(&opt, false, false)
+        assert!(validate_follow_options(&opt, false)
             .unwrap_err()
             .contains("JSON"));
 
         let opt = Opt::try_parse_from(["jless", "--follow", "input.json"]).unwrap();
-        assert!(validate_follow_options(&opt, false, false)
+        assert!(validate_follow_options(&opt, false)
             .unwrap_err()
             .contains("stdin"));
 
         let opt = Opt::try_parse_from(["jless", "--follow"]).unwrap();
-        assert!(validate_follow_options(&opt, false, true)
-            .unwrap_err()
-            .contains("redirected stdout"));
+        assert!(validate_follow_options(&opt, false).is_ok());
+    }
+
+    #[test]
+    fn initial_follow_wait_ignores_previewer_events() {
+        let mut events = vec![
+            Ok(TuiEvent::WinChEvent),
+            Ok(TuiEvent::MouseEvent(crate::input::MouseEvent::Press(
+                crate::input::MouseButton::WheelDown,
+                1,
+                1,
+            ))),
+            Ok(TuiEvent::KeyEvent(Key::Char('g'))),
+            Ok(TuiEvent::Follow(FollowEvent::Batch("{}\n".to_string()))),
+        ]
+        .into_iter();
+
+        assert_eq!(
+            wait_for_initial_follow_batch(&mut events),
+            Ok(Some("{}\n".to_string()))
+        );
+    }
+
+    #[test]
+    fn initial_follow_viewer_wait_honors_quit_and_interrupt() {
+        for event in [
+            TuiEvent::KeyEvent(Key::Char('q')),
+            TuiEvent::KeyEvent(Key::Ctrl('c')),
+        ] {
+            let mut events = vec![Ok(event)].into_iter();
+            assert_eq!(wait_for_initial_follow_batch(&mut events), Ok(None));
+        }
     }
 }

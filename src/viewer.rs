@@ -50,6 +50,52 @@ impl JsonViewer {
             mode,
         }
     }
+
+    pub fn is_at_bottom(&self) -> bool {
+        let last_row = match self.mode {
+            Mode::Line => self.flatjson.last_visible_index(),
+            Mode::Data => self.flatjson.last_visible_item(),
+        };
+        self.focused_row == last_row
+    }
+
+    pub fn replace_document(&mut self, flatjson: FlatJson, follow_bottom: bool) {
+        let collapsed_containers: Vec<_> = self
+            .flatjson
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                row.is_opening_of_container()
+                    .then_some((index, row.is_array()))
+                    .filter(|_| row.is_collapsed())
+            })
+            .collect();
+
+        self.flatjson = flatjson;
+
+        for (index, was_array) in collapsed_containers {
+            if self
+                .flatjson
+                .0
+                .get(index)
+                .is_some_and(|row| row.is_opening_of_container() && row.is_array() == was_array)
+            {
+                self.flatjson.collapse(index);
+            }
+        }
+
+        self.focused_row = self.focused_row.min(self.flatjson.0.len() - 1);
+        self.top_row = self.top_row.min(self.flatjson.0.len() - 1);
+        self.clear_history();
+        self.desired_depth = self.flatjson[self.focused_row].depth;
+
+        if follow_bottom {
+            self.focus_bottom();
+        }
+
+        self.ensure_focused_row_is_visible();
+    }
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -2093,6 +2139,78 @@ mod tests {
         );
         viewer.flatjson.collapse(3);
         assert_window_tracking(&mut viewer, vec![(Action::FocusBottom, 0, 3)]);
+    }
+
+    #[test]
+    fn replacing_document_follows_the_bottom_only_when_focus_is_there() {
+        let mut viewer = JsonViewer::new(
+            parse_top_level_json("1\n2".to_string()).unwrap(),
+            Mode::Line,
+        );
+        viewer.dimensions.height = 2;
+        viewer.perform_action(Action::FocusBottom);
+        assert!(viewer.is_at_bottom());
+
+        viewer.replace_document(
+            parse_top_level_json("1\n2\n3".to_string()).unwrap(),
+            viewer.is_at_bottom(),
+        );
+        assert_eq!(viewer.focused_row, 2);
+        assert!(viewer.is_at_bottom());
+
+        viewer.perform_action(Action::FocusTop);
+        assert!(!viewer.is_at_bottom());
+        viewer.replace_document(
+            parse_top_level_json("1\n2\n3\n4".to_string()).unwrap(),
+            viewer.is_at_bottom(),
+        );
+        assert_eq!(viewer.focused_row, 0);
+    }
+
+    #[test]
+    fn replacing_document_preserves_valid_focus_and_clamps_display_state() {
+        let mut viewer = JsonViewer::new(
+            parse_top_level_json("1\n2\n3".to_string()).unwrap(),
+            Mode::Line,
+        );
+        viewer.scrolloff_setting = 0;
+        viewer.focused_row = 1;
+        viewer.top_row = 1;
+        viewer.back_history.push(0);
+        viewer.forward_history.push(2);
+
+        viewer.replace_document(
+            parse_top_level_json("1\n2\n3\n4".to_string()).unwrap(),
+            false,
+        );
+        assert_eq!(viewer.focused_row, 1);
+        assert_eq!(viewer.top_row, 1);
+        assert!(viewer.back_history.is_empty());
+        assert!(viewer.forward_history.is_empty());
+
+        viewer.focused_row = 3;
+        viewer.top_row = 3;
+        viewer.replace_document(parse_top_level_json("1".to_string()).unwrap(), false);
+        assert_eq!(viewer.focused_row, 0);
+        assert_eq!(viewer.top_row, 0);
+    }
+
+    #[test]
+    fn replacing_document_preserves_existing_collapsed_containers() {
+        let mut viewer = JsonViewer::new(
+            parse_top_level_json("{\"items\":[1]}\n2".to_string()).unwrap(),
+            Mode::Line,
+        );
+        viewer.flatjson.collapse(0);
+        viewer.flatjson.collapse(1);
+
+        viewer.replace_document(
+            parse_top_level_json("{\"items\":[1]}\n2\n3".to_string()).unwrap(),
+            false,
+        );
+
+        assert!(viewer.flatjson[0].is_collapsed());
+        assert!(viewer.flatjson[1].is_collapsed());
     }
 
     #[test]

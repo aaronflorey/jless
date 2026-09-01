@@ -18,6 +18,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::Editor;
 
 use crate::flatjson;
+use crate::follow::FollowEvent;
 use crate::input::Key;
 use crate::input::MouseButton::{Left, WheelDown, WheelUp};
 use crate::input::MouseEvent::Press;
@@ -34,12 +35,16 @@ use crate::viewer::{Action, JsonViewer, Mode};
 pub struct App {
     viewer: JsonViewer,
     screen_writer: ScreenWriter,
+    input_data: String,
     input_state: InputState,
     input_buffer: Vec<u8>,
     input_filename: String,
     search_state: SearchState,
     message: Option<(String, MessageSeverity)>,
+    message_persistent: bool,
     mouse_capture_enabled: bool,
+    #[cfg(test)]
+    redraw_count: usize,
     #[cfg(feature = "clipboard")]
     clipboard_context: Result<Clipboard, Error>,
 }
@@ -118,7 +123,7 @@ impl App {
         input_filename: String,
         stdout: Stdout,
     ) -> Result<App, String> {
-        let flatjson = match Self::parse_input(data, data_format) {
+        let flatjson = match Self::parse_input(data.clone(), data_format) {
             Ok(flatjson) => flatjson,
             Err(err) => return Err(format!("Unable to parse input: {err:?}")),
         };
@@ -137,12 +142,16 @@ impl App {
         Ok(App {
             viewer,
             screen_writer,
+            input_data: data,
             input_state: InputState::Default,
             input_buffer: vec![],
             input_filename,
             search_state: SearchState::empty(),
             message: None,
+            message_persistent: false,
             mouse_capture_enabled: true,
+            #[cfg(test)]
+            redraw_count: 0,
             #[cfg(feature = "clipboard")]
             clipboard_context: Clipboard::new(),
         })
@@ -156,7 +165,17 @@ impl App {
     }
 
     pub fn run(&mut self, input: Box<dyn Iterator<Item = io::Result<TuiEvent>>>) {
-        let dimensions = TTYDimensions::from_size(terminal::size().unwrap());
+        self.run_with_terminal_size(input, || terminal::size().unwrap());
+    }
+
+    fn run_with_terminal_size<F>(
+        &mut self,
+        input: Box<dyn Iterator<Item = io::Result<TuiEvent>>>,
+        mut terminal_size: F,
+    ) where
+        F: FnMut() -> (u16, u16),
+    {
+        let dimensions = TTYDimensions::from_size(terminal_size());
         self.viewer.dimensions = dimensions.without_status_bar();
         self.screen_writer.dimensions = dimensions;
         self.draw_screen();
@@ -184,6 +203,16 @@ impl App {
                 }
             };
 
+            let event = match event {
+                TuiEvent::Follow(follow_event) => {
+                    self.handle_follow_event(follow_event);
+                    self.draw_screen();
+                    self.clear_message_after_draw();
+                    continue;
+                }
+                event => event,
+            };
+
             // This state trumps everything else. We won't do anything until the user
             // hits a key, then we will redraw the screen and return to the default input
             // state. (We ignore the actual value of the key they press.)
@@ -193,13 +222,14 @@ impl App {
                     self.input_state = InputState::Default;
                     self.draw_screen();
                     self.message = None;
+                    self.message_persistent = false;
                 }
                 continue;
             }
 
             if self.input_state == InputState::ShowingKeybindingHelp {
                 if matches!(event, WinChEvent) {
-                    let dimensions = TTYDimensions::from_size(terminal::size().unwrap());
+                    let dimensions = TTYDimensions::from_size(terminal_size());
                     self.screen_writer.dimensions = dimensions;
                     self.viewer.perform_action(Action::ResizeViewerDimensions(
                         dimensions.without_status_bar(),
@@ -209,6 +239,7 @@ impl App {
                     self.input_state = InputState::Default;
                     self.draw_screen();
                     self.message = None;
+                    self.message_persistent = false;
                 }
                 continue;
             }
@@ -255,7 +286,7 @@ impl App {
                 // Put this first so the current input state doesn't get reset
                 // when resizing the window.
                 WinChEvent => {
-                    let dimensions = TTYDimensions::from_size(terminal::size().unwrap());
+                    let dimensions = TTYDimensions::from_size(terminal_size());
                     self.screen_writer.dimensions = dimensions;
                     Some(Action::ResizeViewerDimensions(
                         dimensions.without_status_bar(),
@@ -659,6 +690,7 @@ impl App {
                     self.set_error_message(format!("Unknown terminal event: {event}"));
                     None
                 }
+                TuiEvent::Follow(_) => unreachable!("follow events are handled above"),
             };
 
             if let Some(action) = action {
@@ -686,8 +718,36 @@ impl App {
             }
 
             self.draw_screen();
-            self.message = None;
+            self.clear_message_after_draw();
         }
+    }
+
+    fn handle_follow_event(&mut self, event: FollowEvent) {
+        match event {
+            FollowEvent::Batch(batch) => {
+                if let Err(error) = self.append_follow_batch(&batch) {
+                    self.set_persistent_error_message(format!(
+                        "Unable to ingest JSON value: {error}"
+                    ));
+                }
+            }
+            FollowEvent::Eof => {}
+            FollowEvent::Error(error) => self.set_persistent_error_message(error),
+        }
+    }
+
+    fn append_follow_batch(&mut self, batch: &str) -> Result<(), String> {
+        let mut input_data = self.input_data.clone();
+        input_data.push_str(batch);
+
+        let flatjson = Self::parse_input(input_data.clone(), DataFormat::Json)?;
+        let follow_bottom = self.viewer.is_at_bottom();
+
+        self.input_data = input_data;
+        self.viewer.replace_document(flatjson, follow_bottom);
+        self.screen_writer.clear_document_state();
+        self.search_state.invalidate();
+        Ok(())
     }
 
     pub fn restore_terminal(&mut self) {
@@ -726,6 +786,10 @@ impl App {
     }
 
     fn draw_screen(&mut self) {
+        #[cfg(test)]
+        {
+            self.redraw_count += 1;
+        }
         self.screen_writer.print(
             &self.viewer,
             &self.input_buffer,
@@ -747,15 +811,29 @@ impl App {
     }
 
     fn set_info_message(&mut self, s: String) {
+        self.message_persistent = false;
         self.message = Some((s, MessageSeverity::Info));
     }
 
     fn set_warning_message(&mut self, s: String) {
+        self.message_persistent = false;
         self.message = Some((s, MessageSeverity::Warn));
     }
 
     fn set_error_message(&mut self, s: String) {
+        self.message_persistent = false;
         self.message = Some((s, MessageSeverity::Error));
+    }
+
+    fn set_persistent_error_message(&mut self, s: String) {
+        self.message_persistent = true;
+        self.message = Some((s, MessageSeverity::Error));
+    }
+
+    fn clear_message_after_draw(&mut self) {
+        if !self.message_persistent {
+            self.message = None;
+        }
     }
 
     // Get user input via a readline prompt. May fail to return input if
@@ -1248,6 +1326,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{App, Command, ContentTarget, HistoryDirection};
+    use crate::follow::FollowEvent;
+    use crate::input::{Key, TuiEvent};
+    use crate::search::{SearchDirection, SearchState};
     use clap::Parser;
 
     #[test]
@@ -1313,5 +1394,148 @@ mod tests {
             app.get_content_target_data(ContentTarget::String).unwrap(),
             "line\n\tvalue"
         );
+    }
+
+    #[test]
+    fn follow_batches_refresh_without_moving_focus_after_navigation() {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        let mut app = App::new(
+            &opt,
+            "1\n".to_string(),
+            crate::options::DataFormat::Json,
+            "STDIN".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap();
+
+        let events = [
+            TuiEvent::Follow(FollowEvent::Batch("2\n".to_string())),
+            TuiEvent::KeyEvent(Key::Char('g')),
+            TuiEvent::Follow(FollowEvent::Batch("3\n".to_string())),
+        ];
+        for event in events {
+            match event {
+                TuiEvent::Follow(event) => app.handle_follow_event(event),
+                TuiEvent::KeyEvent(Key::Char('g')) => {
+                    app.viewer.perform_action(crate::viewer::Action::FocusTop)
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        assert_eq!(app.input_data, "1\n2\n3\n");
+        assert_eq!(app.viewer.focused_row, 0);
+        assert_eq!(app.viewer.flatjson.0.len(), 3);
+    }
+
+    #[test]
+    fn event_loop_dispatches_follow_and_terminal_events_without_waiting() {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        let mut app = App::new(
+            &opt,
+            "1\n".to_string(),
+            crate::options::DataFormat::Json,
+            "STDIN".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap();
+
+        let events = [
+            Ok(TuiEvent::Follow(FollowEvent::Batch("2\n".to_string()))),
+            Ok(TuiEvent::KeyEvent(Key::Char('g'))),
+            Ok(TuiEvent::MouseEvent(crate::input::MouseEvent::Press(
+                crate::input::MouseButton::WheelUp,
+                1,
+                1,
+            ))),
+            Ok(TuiEvent::WinChEvent),
+            Ok(TuiEvent::Follow(FollowEvent::Batch("3\n".to_string()))),
+            Ok(TuiEvent::Follow(FollowEvent::Eof)),
+            Ok(TuiEvent::KeyEvent(Key::Char('q'))),
+        ];
+        let mut sizes = [(80, 24), (100, 30)].into_iter();
+        app.run_with_terminal_size(Box::new(events.into_iter()), || {
+            sizes.next().unwrap_or((100, 30))
+        });
+
+        assert_eq!(app.input_data, "1\n2\n3\n");
+        assert_eq!(app.viewer.focused_row, 0);
+        assert_eq!(app.viewer.flatjson.0.len(), 3);
+        assert_eq!(app.screen_writer.dimensions.width, 100);
+        assert_eq!(app.viewer.dimensions.width, 100);
+        assert_eq!(app.redraw_count, 7);
+    }
+
+    #[test]
+    fn follow_error_keeps_accepted_values_and_persists_in_status() {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        let mut app = App::new(
+            &opt,
+            "1\n".to_string(),
+            crate::options::DataFormat::Json,
+            "STDIN".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap();
+
+        app.handle_follow_event(FollowEvent::Batch("2\n".to_string()));
+        app.handle_follow_event(FollowEvent::Error("invalid JSON input".to_string()));
+
+        assert_eq!(app.viewer.flatjson.0.len(), 2);
+        assert_eq!(
+            app.message.as_ref().map(|(message, _)| message.as_str()),
+            Some("invalid JSON input")
+        );
+        assert!(app.message_persistent);
+        app.clear_message_after_draw();
+        assert!(app.message.is_some());
+    }
+
+    #[test]
+    fn follow_eof_leaves_the_populated_viewer_available() {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        let mut app = App::new(
+            &opt,
+            "1\n2\n".to_string(),
+            crate::options::DataFormat::Json,
+            "STDIN".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap();
+
+        app.handle_follow_event(FollowEvent::Eof);
+
+        assert_eq!(app.viewer.flatjson.0.len(), 2);
+        assert_eq!(app.viewer.focused_row, 0);
+    }
+
+    #[test]
+    fn replacing_follow_document_invalidates_navigation_and_search_state() {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        let mut app = App::new(
+            &opt,
+            "1\n2\n3\n".to_string(),
+            crate::options::DataFormat::Json,
+            "STDIN".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap();
+
+        app.viewer.back_history.push(0);
+        app.viewer.forward_history.push(1);
+        app.search_state = SearchState::initialize_search(
+            "2".to_string(),
+            &app.viewer.flatjson.1,
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert!(app.search_state.any_matches());
+
+        app.handle_follow_event(FollowEvent::Batch("4\n".to_string()));
+
+        assert!(app.viewer.back_history.is_empty());
+        assert!(app.viewer.forward_history.is_empty());
+        assert!(!app.search_state.any_matches());
+        assert!(!app.search_state.showing_matches());
     }
 }
