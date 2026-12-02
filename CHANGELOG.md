@@ -2,6 +2,8 @@ main
 ====
 
 Improvements:
+- Add `jless --mcp`, a Model Context Protocol server with `outline`, `schema`,
+  `search`, and `get` tools for AI agents to navigate large JSON/YAML files.
 - Add OSC 52 terminal clipboard fallback when native arboard clipboard support
   is unavailable or fails.
 - Add exact `:goto` path jumps, depth-based `:fold`, and `[`/`]` jump history.

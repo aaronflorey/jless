@@ -83,6 +83,11 @@ pub struct Opt {
     /// Follow newline-delimited JSON values from stdin or a file as they arrive.
     #[arg(long)]
     pub follow: bool,
+
+    /// Run as a Model Context Protocol server on stdin/stdout for AI agents to
+    /// navigate JSON/YAML files.
+    #[arg(long, conflicts_with_all = ["input", "follow"])]
+    pub mcp: bool,
 }
 
 impl Opt {

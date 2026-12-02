@@ -27,6 +27,7 @@ mod jsonparser;
 mod jsonstringunescaper;
 mod jsontokenizer;
 mod lineprinter;
+mod mcp;
 mod options;
 mod screenwriter;
 mod search;
@@ -41,6 +42,14 @@ use options::{DataFormat, Opt};
 
 fn main() {
     let opt = Opt::parse();
+
+    if opt.mcp {
+        if let Err(err) = mcp::run(io::stdin().lock(), io::stdout().lock()) {
+            eprintln!("MCP server error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if opt.follow {
         if let Err(err) = run_follow(&opt) {

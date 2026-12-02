@@ -66,6 +66,30 @@ through unchanged.
 Use `:goto <path>` for an exact tree path, `:fold <depth>` to set a uniform
 folding depth, and `[` or `]` to move through explicit jump history.
 
+### MCP server (for AI agents)
+
+`jless --mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
+server over stdin/stdout, so an AI agent can explore large JSON and YAML files
+without loading them into its context. Every tool takes a `file`, and paths use
+the same syntax as `:goto` (`.users[0].name`, `.items[-1]`).
+
+- `outline`: show the structure of a file or path, with sizes and string previews.
+- `schema`: infer the merged shape of a value, e.g. the fields of every record in a large array.
+- `search`: find keys and/or values by text or regex, returning paths.
+- `get`: return exact values for one or more paths.
+
+Add it to an MCP client's configuration:
+
+```json
+{"mcpServers": {"jless": {"command": "jless", "args": ["--mcp"]}}}
+```
+
+or, for Claude Code:
+
+```
+claude mcp add jless -- jless --mcp
+```
+
 ## Website
 
 [jless.io](https://jless.io) is the official website for `jless`. Code
