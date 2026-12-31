@@ -140,7 +140,8 @@
 
    :w[rite]  <name>   Write the input JSON to a file.
    :w[rite]! <name>   Write the input JSON to a file, even if the file already
-                        exists.
+                        exists. While showing the results of a query, these
+                        commands write the results.
    :goto <path>       Focus the exact path, with or without the leading "input".
 
                                      [1mSEARCH[0m
@@ -223,6 +224,28 @@
 
       When the input is newline-delimited JSON, an actual newline will
       separate each top-level JSON element in the internal representation.
+
+                                    [1mQUERYING[0m
+
+      Queries show the results of running a jq filter on the input.
+
+  |                Enter a filter, or edit the last one. Clear it to go back
+                     to the input.
+  :query <filter>  Show the results of a filter.
+  :query           Go back to the input.
+
+      Some examples:
+
+        .users[] | select(.age > 30)
+        .items | group_by(.type) | map({type: .[0].type, count: length})
+
+      Filters always run on the input, not on the results of the previous
+      query. When the input is newline-delimited JSON, the filter runs once for
+      each top-level element. Use "[., inputs]" to get all of them as an array.
+
+      Filters are run by jaq, which differs from jq in some details:
+
+        https://gedenkt.at/jaq/manual/
 
                              [1mDATA MODE VS LINE MODE[0m
 

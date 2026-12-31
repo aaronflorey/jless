@@ -29,6 +29,7 @@ mod jsontokenizer;
 mod lineprinter;
 mod mcp;
 mod options;
+mod query;
 mod screenwriter;
 mod search;
 mod terminal;

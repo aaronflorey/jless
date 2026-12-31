@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -21,6 +22,8 @@ use crate::flatjson::{
     self, ContainerType, FlatJson, Index, OptionIndex, PathType, Value as FlatValue,
 };
 use crate::lineprinter::js_identifier;
+use crate::options::DataFormat;
+use crate::query;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_LISTED_KEYS: usize = 30;
@@ -29,8 +32,8 @@ const DEFAULT_MAX_STRING: usize = 80;
 const INSTRUCTIONS: &str = "Navigate large JSON/YAML files without reading them whole. \
 Start with `outline` on the file to see its shape (keys, array lengths, sizes) and drill into \
 interesting parts with `outline` and a `path`. Use `schema` on a large array to learn the fields \
-and types of its records in one call, `search` to locate keys or values by text or regex, and \
-`get` to read exact values. Every tool takes `file` (absolute, or relative to the server's \
+and types of its records in one call, `search` to locate keys or values by text or regex, \
+`get` to read exact values, and `query` to filter, count, group or reshape data with a jq filter. Every tool takes `file` (absolute, or relative to the server's \
 working directory). Paths look like `.users[0].name`, `.config[\"my key\"]`, `.items[-1]`; `.` is \
 the root. Paths printed by `search` can be passed straight to the other tools.";
 
@@ -104,6 +107,20 @@ case_sensitive=false, match=`both`, limit=50, offset=0, max_string=80.",
         schema: search_schema,
         handler: tool_search,
     },
+    Tool {
+        name: "query",
+        description: "Run a jq filter on a JSON/YAML file, to select records by condition, \
+aggregate, or reshape data without reading it. Example: \
+`[.users[] | select(.age > 30)] | group_by(.city) | map({city: .[0].city, n: length})`. \
+Returns one compact JSON value per line, as many as fit in `limit` and `max_chars`, then a hint \
+with the `offset` for the next page. A single result longer than `max_chars` is never cut \
+mid-JSON: you get its summary instead, so make the filter more specific. In files with several \
+top-level values (NDJSON), the filter runs once per value, as in jq; use `[., inputs]` to get all \
+of them as one array. Standard jq builtins are available except `env` and modules. Defaults: \
+limit=50, offset=0, max_chars=20000.",
+        schema: query_schema,
+        handler: tool_query,
+    },
 ];
 
 fn with_file_property(mut properties: Json, required: &[&str]) -> Json {
@@ -164,6 +181,18 @@ fn search_schema() -> Json {
             "max_string": {"type": "integer", "minimum": 0, "default": DEFAULT_MAX_STRING, "description": "Strings longer than this many characters are truncated in previews."}
         }),
         &["query"],
+    )
+}
+
+fn query_schema() -> Json {
+    with_file_property(
+        json!({
+            "filter": {"type": "string", "description": "The jq filter, e.g. `.items[] | select(.price > 10) | .name`."},
+            "limit": {"type": "integer", "minimum": 0, "default": 50, "description": "Maximum results returned."},
+            "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Results to skip (paging)."},
+            "max_chars": {"type": "integer", "minimum": 0, "default": 20000, "description": "Size limit for all returned results together."}
+        }),
+        &["filter"],
     )
 }
 
@@ -345,6 +374,9 @@ struct Document {
     flat: FlatJson,
     // Row index of each top-level value.
     docs: Vec<Index>,
+    // The original text of a YAML file. Unlike for JSON, `flat` does not keep
+    // enough of it to run queries on.
+    yaml_source: Option<String>,
     modified: Option<SystemTime>,
     len: u64,
 }
@@ -367,13 +399,14 @@ impl Server {
                 path.extension().and_then(|ext| ext.to_str()),
                 Some("yaml" | "yml")
             );
+            let yaml_source = is_yaml.then(|| text.clone());
             let parsed = if is_yaml {
                 flatjson::parse_top_level_yaml(text)
             } else {
                 flatjson::parse_top_level_json(text)
             };
             let flat = parsed.map_err(|err| format!("Cannot parse {file}: {err}"))?;
-            let doc = Document::new(flat, modified, len);
+            let doc = Document::new(flat, yaml_source, modified, len);
             self.cache.insert(path.clone(), doc);
         }
 
@@ -500,7 +533,12 @@ fn some(index: OptionIndex) -> Option<Index> {
 }
 
 impl Document {
-    fn new(flat: FlatJson, modified: Option<SystemTime>, len: u64) -> Self {
+    fn new(
+        flat: FlatJson,
+        yaml_source: Option<String>,
+        modified: Option<SystemTime>,
+        len: u64,
+    ) -> Self {
         let mut docs = vec![0];
         while let Some(next) = some(flat[docs[docs.len() - 1]].next_sibling) {
             docs.push(next);
@@ -508,6 +546,7 @@ impl Document {
         Document {
             flat,
             docs,
+            yaml_source,
             modified,
             len,
         }
@@ -1382,6 +1421,77 @@ impl Document {
 }
 
 // ---------------------------------------------------------------------------
+// Tool: query
+// ---------------------------------------------------------------------------
+
+fn tool_query(server: &mut Server, args: &Json) -> Result<String, String> {
+    let file = str_arg(args, "file")?;
+    let filter = str_arg(args, "filter")?;
+    let limit = usize_arg(args, "limit", 50)?;
+    let offset = usize_arg(args, "offset", 0)?;
+    let max_chars = usize_arg(args, "max_chars", 20_000)?;
+
+    let doc = server.load(file)?;
+    let (text, format) = match &doc.yaml_source {
+        Some(source) => (source, DataFormat::Yaml),
+        None => (&doc.flat.1, DataFormat::Json),
+    };
+
+    let mut seen = 0;
+    let mut chars = 0;
+    let mut lines = Vec::new();
+    let mut has_more = false;
+    let outcome = query::run(filter, text, format, |json| {
+        seen += 1;
+        if seen <= offset {
+            return ControlFlow::Continue(());
+        }
+        let len = json.chars().count();
+        if lines.len() == limit || (!lines.is_empty() && chars + len > max_chars) {
+            has_more = true;
+            return ControlFlow::Break(());
+        }
+        chars += len;
+        lines.push(if len > max_chars {
+            summarize_result(json, max_chars)
+        } else {
+            json
+        });
+        ControlFlow::Continue(())
+    });
+
+    match outcome {
+        Err(err) if lines.is_empty() => return Err(err),
+        Err(err) => lines.push(format!("… stopped by an error: {err}")),
+        Ok(()) if has_more => {
+            lines.push(format!("… use offset={} for more", offset + lines.len()));
+        }
+        Ok(()) if seen == 0 => return Ok("No results".to_string()),
+        Ok(()) if lines.is_empty() => {
+            return Err(format!(
+                "offset {offset} is past the last result ({})",
+                plural(seen, "result", "results")
+            ));
+        }
+        Ok(()) => {}
+    }
+    Ok(lines.join("\n"))
+}
+
+fn summarize_result(json: String, max_chars: usize) -> String {
+    let summary = match flatjson::parse_top_level_json(json) {
+        Ok(flat) => {
+            let result = Document::new(flat, None, None, 0);
+            result.describe(result.root(), DEFAULT_MAX_STRING)
+        }
+        Err(err) => format!("unreadable result ({err})"),
+    };
+    format!(
+        "{summary}; exceeds max_chars ({max_chars}), use a more specific filter or a larger max_chars"
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1427,6 +1537,7 @@ mod tests {
     fn doc_from_json(text: &str) -> Document {
         Document::new(
             flatjson::parse_top_level_json(text.to_string()).unwrap(),
+            None,
             None,
             0,
         )
@@ -1536,6 +1647,72 @@ mod tests {
 
         let single = doc_from_json("[5]");
         assert_eq!(resolved_path(&single, "[0]"), "[0]");
+    }
+
+    #[test]
+    fn query_pages_results_and_summarizes_large_ones() {
+        let file = TempFile::new(
+            "query.json",
+            r#"{"users": [{"id": 1, "age": 20}, {"id": 2, "age": 40}, {"id": 3, "age": 50}]}"#,
+        );
+        let mut server = Server::default();
+        let mut query = |mut arguments: Json| {
+            arguments["file"] = json!(file.path());
+            call(&mut server, "query", arguments)
+        };
+
+        let ok = |text: &str| (text.to_string(), false);
+        let adults = ".users[] | select(.age > 30) | {id}";
+        assert_eq!(
+            query(json!({"filter": adults})),
+            ok("{\"id\":2}\n{\"id\":3}")
+        );
+        assert_eq!(
+            query(json!({"filter": adults, "limit": 1})),
+            ok("{\"id\":2}\n… use offset=1 for more")
+        );
+        assert_eq!(
+            query(json!({"filter": adults, "limit": 1, "offset": 1})),
+            ok("{\"id\":3}")
+        );
+        assert_eq!(
+            query(json!({"filter": adults, "max_chars": 10})),
+            ok("{\"id\":2}\n… use offset=1 for more")
+        );
+        assert_eq!(query(json!({"filter": "empty"})), ok("No results"));
+
+        let (text, _) = query(json!({"filter": ".users, 1", "max_chars": 10}));
+        assert!(
+            text.starts_with("[3 items]; exceeds max_chars (10)")
+                && text.ends_with("use offset=1 for more"),
+            "{text}"
+        );
+
+        let (text, is_error) = query(json!({"filter": adults, "offset": 9}));
+        assert!(is_error && text.contains("(2 results)"), "{text}");
+        let (text, is_error) = query(json!({"filter": "nope"}));
+        assert!(is_error && text.contains("undefined filter"), "{text}");
+        let (text, is_error) = query(json!({"filter": "1, .users.x"}));
+        assert!(
+            !is_error && text.starts_with("1\n… stopped by an error"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn query_reads_yaml_from_its_source() {
+        let file = TempFile::new("query.yaml", "- 'a \"b\"'\n- {k: true}\n");
+        let (text, is_error) = call(
+            &mut Server::default(),
+            "query",
+            json!({"file": file.path(), "filter": ".[]"}),
+        );
+        assert!(!is_error);
+        assert_eq!(
+            text,
+            r#""a \"b\""
+{"k":true}"#
+        );
     }
 
     #[test]
@@ -2034,7 +2211,7 @@ mod tests {
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "jless");
         let tools = responses[1]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["outline", "get", "schema", "search"]);
+        assert_eq!(names, ["outline", "get", "schema", "search", "query"]);
         assert!(tools
             .iter()
             .all(|t| t["inputSchema"]["required"][0] == "file"));

@@ -127,6 +127,10 @@ const KEYBINDING_HELP: &[KeybindingHelpRow] = &[
         ],
     },
     KeybindingHelpRow {
+        section: "Query",
+        bindings: &[("|", "filter with jq"), (":query", "back to input")],
+    },
+    KeybindingHelpRow {
         section: "Copy",
         bindings: &[
             ("yy", "value"),
@@ -570,13 +574,16 @@ impl ScreenWriter {
         Ok(())
     }
 
-    pub fn get_command(&mut self, prompt: &str) -> rustyline::Result<String> {
+    // `initial` is editable text that the prompt starts out with.
+    pub fn get_command(&mut self, prompt: &str, initial: &str) -> rustyline::Result<String> {
         execute!(self.stdout, Show)?;
         let _ = self.terminal.position_cursor(1, self.dimensions.height);
         self.terminal.flush_contents(&mut self.stdout)?;
 
         let _ = disable_raw_mode();
-        let result = self.command_editor.readline(prompt);
+        let result = self
+            .command_editor
+            .readline_with_initial(prompt, (initial, ""));
         let _ = enable_raw_mode();
         execute!(self.stdout, Hide)?;
 

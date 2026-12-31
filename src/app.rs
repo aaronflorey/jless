@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io;
 use std::io::Stdout;
 use std::io::Write;
+use std::ops::ControlFlow;
 
 #[cfg(feature = "clipboard")]
 use arboard::{Clipboard, Error};
@@ -27,6 +28,7 @@ use crate::input::TuiEvent::{KeyEvent, MouseEvent, WinChEvent};
 use crate::jsonstringunescaper::{safe_unescape_json_string, UnescapeError};
 use crate::lineprinter::js_identifier;
 use crate::options::{DataFormat, Opt};
+use crate::query;
 use crate::screenwriter::{MessageSeverity, ScreenWriter};
 use crate::search::{JumpDirection, SearchDirection, SearchState};
 use crate::types::TTYDimensions;
@@ -36,6 +38,11 @@ pub struct App {
     viewer: JsonViewer,
     screen_writer: ScreenWriter,
     input_data: String,
+    data_format: DataFormat,
+    // Set while `viewer` shows the results of a query instead of the input.
+    query: Option<ActiveQuery>,
+    // The filter as last entered, valid or not, so that it can be corrected.
+    last_filter: String,
     input_state: InputState,
     input_buffer: Vec<u8>,
     input_filename: String,
@@ -47,6 +54,11 @@ pub struct App {
     redraw_count: usize,
     #[cfg(feature = "clipboard")]
     clipboard_context: Result<Clipboard, Error>,
+}
+
+struct ActiveQuery {
+    filter: String,
+    input_viewer: JsonViewer,
 }
 
 // State to determine how to process the next event input.
@@ -92,6 +104,7 @@ enum Command {
     Help,
     Goto(String),
     Fold(String),
+    Query(String),
     SetShowLineNumber(Option<bool>),
     SetShowRelativeLineNumber(Option<bool>),
     SetMouseCapture(Option<bool>),
@@ -143,6 +156,9 @@ impl App {
             viewer,
             screen_writer,
             input_data: data,
+            data_format,
+            query: None,
+            last_filter: String::new(),
             input_state: InputState::Default,
             input_buffer: vec![],
             input_filename,
@@ -518,6 +534,13 @@ impl App {
                             jumped_to_search_match = action.is_some();
                             action
                         }
+                        Key::Char('|') => {
+                            let last_filter = self.last_filter.clone();
+                            if let Some(filter) = self.readline("| ", &last_filter, "query") {
+                                self.run_query(filter.trim());
+                            }
+                            None
+                        }
                         // These ignore the input buffer
                         Key::Char('w') => Some(Action::MoveDownUntilDepthChange),
                         Key::Char('b') => Some(Action::MoveUpUntilDepthChange),
@@ -572,7 +595,7 @@ impl App {
                             None
                         }
                         Key::Char(':') => {
-                            if let Some(command) = self.readline(":", "command") {
+                            if let Some(command) = self.readline(":", "", "command") {
                                 match Self::parse_command(&command) {
                                     Command::Quit => break,
                                     Command::Help => {
@@ -613,6 +636,16 @@ impl App {
                                             None
                                         }
                                     },
+                                    Command::Query(filter) => {
+                                        if filter.is_empty() && self.query.is_none() {
+                                            self.set_warning_message(
+                                                "Usage: :query <jq filter>".to_string(),
+                                            );
+                                        } else {
+                                            self.run_query(&filter);
+                                        }
+                                        None
+                                    }
                                     Command::SetShowLineNumber(Some(new_val)) => {
                                         self.screen_writer.show_line_numbers = new_val;
                                         None
@@ -741,13 +774,116 @@ impl App {
         input_data.push_str(batch);
 
         let flatjson = Self::parse_input(input_data.clone(), DataFormat::Json)?;
-        let follow_bottom = self.viewer.is_at_bottom();
-
         self.input_data = input_data;
-        self.viewer.replace_document(flatjson, follow_bottom);
+
+        let input_viewer = match &mut self.query {
+            Some(query) => &mut query.input_viewer,
+            None => &mut self.viewer,
+        };
+        let follow_bottom = input_viewer.is_at_bottom();
+        input_viewer.replace_document(flatjson, follow_bottom);
+
+        if let Some(query) = &self.query {
+            let filter = query.filter.clone();
+            if let Some(results) = self.query_results(&filter) {
+                let follow_bottom = self.viewer.is_at_bottom();
+                self.viewer.replace_document(results, follow_bottom);
+            }
+        }
         self.screen_writer.clear_document_state();
         self.search_state.invalidate();
         Ok(())
+    }
+
+    // Shows the results of running `filter` on the input, or the input itself
+    // if `filter` is empty.
+    fn run_query(&mut self, filter: &str) {
+        self.last_filter = filter.to_string();
+        if filter.is_empty() {
+            self.close_query();
+            return;
+        }
+        let Some(results) = self.query_results(filter) else {
+            return;
+        };
+
+        let mut results_viewer = JsonViewer::new(results, self.viewer.mode);
+        results_viewer.dimensions = self.viewer.dimensions;
+        results_viewer.scrolloff_setting = self.viewer.scrolloff_setting;
+        let previous_viewer = std::mem::replace(&mut self.viewer, results_viewer);
+
+        let input_viewer = match self.query.take() {
+            Some(query) => query.input_viewer,
+            None => previous_viewer,
+        };
+        self.query = Some(ActiveQuery {
+            filter: filter.to_string(),
+            input_viewer,
+        });
+        self.screen_writer.clear_document_state();
+        self.search_state.invalidate();
+    }
+
+    fn close_query(&mut self) {
+        let Some(query) = self.query.take() else {
+            return;
+        };
+        let results_viewer = std::mem::replace(&mut self.viewer, query.input_viewer);
+
+        // The window and the mode may have changed while the input was hidden.
+        self.viewer
+            .perform_action(Action::ResizeViewerDimensions(results_viewer.dimensions));
+        if self.viewer.mode != results_viewer.mode {
+            self.viewer.perform_action(Action::ToggleMode);
+        }
+        self.screen_writer.clear_document_state();
+        self.search_state.invalidate();
+    }
+
+    // Returns None if there is nothing to show. Problems are reported in the
+    // status bar, also when they occur after the first results.
+    fn query_results(&mut self, filter: &str) -> Option<flatjson::FlatJson> {
+        let input_viewer = self
+            .query
+            .as_ref()
+            .map_or(&self.viewer, |query| &query.input_viewer);
+        let text = match self.data_format {
+            // Includes strings that were decoded with `d`.
+            DataFormat::Json => &input_viewer.flatjson.1,
+            // The viewer's text for YAML is not escaped, so it can't be read back.
+            DataFormat::Yaml => &self.input_data,
+        };
+
+        let mut results = String::new();
+        let outcome = query::run(filter, text, self.data_format, |json| {
+            results.push_str(&json);
+            results.push('\n');
+            ControlFlow::Continue(())
+        });
+
+        if let Err(err) = outcome {
+            self.set_error_message(err);
+        } else if results.is_empty() {
+            self.set_warning_message("Query returned no results".to_string());
+        }
+        if results.is_empty() {
+            return None;
+        }
+
+        match flatjson::parse_top_level_json(results) {
+            Ok(flatjson) => Some(flatjson),
+            Err(err) => {
+                self.set_error_message(format!("Unable to show query results: {err}"));
+                None
+            }
+        }
+    }
+
+    fn display_name(&self) -> String {
+        match &self.query {
+            Some(query) => format!("{} | {}", self.input_filename, query.filter),
+            None => self.input_filename.clone(),
+        }
     }
 
     pub fn restore_terminal(&mut self) {
@@ -790,10 +926,11 @@ impl App {
         {
             self.redraw_count += 1;
         }
+        let display_name = self.display_name();
         self.screen_writer.print(
             &self.viewer,
             &self.input_buffer,
-            &self.input_filename,
+            &display_name,
             &self.search_state,
             &self.message,
             self.input_state == InputState::ShowingKeybindingHelp,
@@ -801,10 +938,11 @@ impl App {
     }
 
     fn draw_status_bar(&mut self) {
+        let display_name = self.display_name();
         self.screen_writer.print_status_bar(
             &self.viewer,
             &self.input_buffer,
-            &self.input_filename,
+            &display_name,
             &self.search_state,
             &self.message,
         );
@@ -839,12 +977,12 @@ impl App {
     // Get user input via a readline prompt. May fail to return input if
     // the user deliberately cancels the prompt via Ctrl-C or Ctrl-D, or
     // if an actual error occurs, in which case an error message is set.
-    fn readline(&mut self, prompt: &str, purpose: &str) -> Option<String> {
+    fn readline(&mut self, prompt: &str, initial: &str, purpose: &str) -> Option<String> {
         // Rustyline reads terminal input directly while raw mode is disabled.
         // Disable mouse capture as well so mouse motion sequences are not
         // interpreted as characters in the prompt.
         let _ = execute!(self.screen_writer.stdout, DisableMouseCapture);
-        let result = self.screen_writer.get_command(prompt);
+        let result = self.screen_writer.get_command(prompt, initial);
         self.apply_mouse_capture_setting();
 
         match result {
@@ -891,7 +1029,7 @@ impl App {
             SearchDirection::Reverse => "?",
         };
 
-        let search_term = self.readline(prompt_str, "search input")?;
+        let search_term = self.readline(prompt_str, "", "search input")?;
 
         // In vim, /<CR> or ?<CR> is a longcut for repeating the previous search.
         if search_term.is_empty() {
@@ -987,6 +1125,7 @@ impl App {
             "q" | "quit" | "quit()" | "exit" | "exit()" if argument.is_empty() => Command::Quit,
             "goto" => Command::Goto(argument.to_string()),
             "fold" => Command::Fold(argument.to_string()),
+            "query" => Command::Query(argument.trim_end().to_string()),
             "set" => match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
                 [arg] => match *arg {
                     "number" => Command::SetShowLineNumber(Some(true)),
@@ -1328,7 +1467,9 @@ mod tests {
     use super::{App, Command, ContentTarget, HistoryDirection};
     use crate::follow::FollowEvent;
     use crate::input::{Key, TuiEvent};
+    use crate::options::DataFormat;
     use crate::search::{SearchDirection, SearchState};
+    use crate::viewer::{Action, Mode};
     use clap::Parser;
 
     #[test]
@@ -1507,6 +1648,88 @@ mod tests {
 
         assert_eq!(app.viewer.flatjson.0.len(), 2);
         assert_eq!(app.viewer.focused_row, 0);
+    }
+
+    fn app_showing(data: &str, data_format: DataFormat) -> App {
+        let opt = crate::options::Opt::parse_from(["jless"]);
+        App::new(
+            &opt,
+            data.to_string(),
+            data_format,
+            "input".to_string(),
+            std::io::stdout(),
+        )
+        .unwrap()
+    }
+
+    fn message(app: &App) -> &str {
+        app.message.as_ref().map_or("", |(message, _)| message)
+    }
+
+    #[test]
+    fn query_replaces_the_view_and_closing_it_restores_the_input_position() {
+        let mut app = app_showing(
+            r#"{"users": [{"name": "a", "age": 1}, {"name": "b", "age": 2}]}"#,
+            DataFormat::Json,
+        );
+        app.viewer.perform_action(Action::MoveDown(3));
+        let focused_row = app.viewer.focused_row;
+
+        app.run_query(".users[] | select(.age > 1)");
+        assert_eq!(app.viewer.flatjson.1, r#"{ "name": "b", "age": 2 }"#);
+        assert_eq!(app.viewer.focused_row, 0);
+
+        // Another query starts from the input again, not from the results.
+        app.run_query(".users | length");
+        assert_eq!(app.viewer.flatjson.1, "2");
+
+        app.viewer.perform_action(Action::ToggleMode);
+        app.run_query("");
+        assert!(app.viewer.flatjson.1.contains("users"));
+        assert_eq!(app.viewer.focused_row, focused_row);
+        assert!(app.viewer.mode == Mode::Line);
+        assert!(app.query.is_none());
+    }
+
+    #[test]
+    fn query_without_results_keeps_the_current_view() {
+        let mut app = app_showing(r#"{"a": [1, "x"]}"#, DataFormat::Json);
+
+        app.run_query("empty");
+        assert_eq!(message(&app), "Query returned no results");
+        app.run_query(".a |");
+        assert!(message(&app).contains("Invalid filter"));
+        assert!(app.query.is_none());
+
+        // Results from before an error are shown together with the error.
+        app.message = None;
+        app.run_query(".a[] | . - 1");
+        assert_eq!(app.viewer.flatjson.1, "0");
+        assert!(app.message.is_some());
+    }
+
+    #[test]
+    fn query_sees_decoded_strings_and_unescaped_yaml() {
+        let mut app = app_showing(r#""{\"a\": 5}""#, DataFormat::Json);
+        app.viewer.decode_focused_string().unwrap();
+        app.run_query(".a");
+        assert_eq!(app.viewer.flatjson.1, "5");
+
+        let mut app = app_showing(r#"a: 'say "hi"'"#, DataFormat::Yaml);
+        app.run_query(".a");
+        assert_eq!(app.viewer.flatjson.1, r#""say \"hi\"""#);
+    }
+
+    #[test]
+    fn follow_batches_update_query_results_and_the_hidden_input() {
+        let mut app = app_showing("1\n2\n", DataFormat::Json);
+        app.run_query("select(. > 1)");
+
+        app.handle_follow_event(FollowEvent::Batch("3\n".to_string()));
+
+        assert_eq!(app.viewer.flatjson.1, "2\n3");
+        app.run_query("");
+        assert_eq!(app.viewer.flatjson.1, "1\n2\n3");
     }
 
     #[test]

@@ -17,6 +17,7 @@ and can be installed as a single standalone binary.
   around and viewing data.
 - Full regex-based search for finding exactly the data you're looking
   for.
+- [jq](https://jqlang.org) filters, to view only the data you need.
 - Exact path jumps, depth-based folding, and back/forward jump history.
 
 `jless` currently supports macOS and Linux. Windows support is planned.
@@ -66,6 +67,12 @@ through unchanged.
 Use `:goto <path>` for an exact tree path, `:fold <depth>` to set a uniform
 folding depth, and `[` or `]` to move through explicit jump history.
 
+Press `|` to filter the input with a [jq](https://jqlang.org) filter, such as
+`.users[] | select(.age > 30)`, and view the results. Press `|` again to edit
+the filter, or run `:query` to go back to the input. `jless` includes the
+[jaq](https://github.com/01mf02/jaq) interpreter, so `jq` does not need to be
+installed.
+
 ### MCP server (for AI agents)
 
 `jless --mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
@@ -77,6 +84,7 @@ the same syntax as `:goto` (`.users[0].name`, `.items[-1]`).
 - `schema`: infer the merged shape of a value, e.g. the fields of every record in a large array.
 - `search`: find keys and/or values by text or regex, returning paths.
 - `get`: return exact values for one or more paths.
+- `query`: run a jq filter to select, aggregate, or reshape data.
 
 Add it to an MCP client's configuration:
 
